@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+
+# Build output and release packages
+build/
+dist/
+*.exe
+*.zip
+
+# Runtime / test artifacts
+*.log
+_debug/
+verify_shots/
+verify_log.md
+*.tmp
+
+# Editors
+.idea/
+.vscode/
