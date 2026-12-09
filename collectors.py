@@ -392,29 +392,45 @@ def collect_keyboard(records, cache):
             return res
         path = max(cands, key=os.path.getmtime)
     now = time.time()
+
+    # 1) The detailed log is the live source: while the keyboard is linked it
+    #    appends a row every ~90s, and the battery column is a real 0..100.
+    #    (The -1 rows are link losses, not a dead column -- skip them.)
     pct = None
-    # 1) daily summary first: it matches the Logitech Solar app and is not
-    #    polluted by the -1/100 blips the detailed log emits on link changes.
-    pct_daily, date_daily = _parse_solar_daily()
-    if pct_daily is not None:
-        dts = _parse_log_time(date_daily, "0:0:0")
-        if dts and now - dts < 3 * 86400:
-            pct = pct_daily
-    # 2) fall back to a fresh detailed reading (last 30 minutes only).
+    src = ""
+    pct_det, ts_det = _parse_solar_detailed()
+    if pct_det is not None and 0 <= now - ts_det <= 1800:
+        pct, src = pct_det, "detailed"
+
+    # 2) Otherwise fall back to the daily summary -- the number the Logitech
+    #    Solar app itself shows.  It is written at 00:01 for the *previous*
+    #    day, so on its own it can be almost 24h old.
     if pct is None:
-        pct_det, ts_det = _parse_solar_detailed()
-        if pct_det is not None and 0 <= now - ts_det <= 1800:
-            pct = pct_det
+        pct_daily, _date_daily = _parse_solar_daily()
+        if pct_daily is not None:
+            pct, src = pct_daily, "daily"
+
     if pct is not None:
+        # Liveness is judged by the detailed log, which is what stops being
+        # written when the keyboard sleeps -- the daily file is only touched
+        # once a day, so its mtime says nothing about the keyboard.
         age = now - os.path.getmtime(path)
         # K750 是太阳能键盘：休眠时 Solar 服务不写日志属正常现象，
         # 电量又几乎不掉，所以 30 分钟内算在线，6 小时内算休眠，再久才算过期。
-        if age < 1800:
+        if src == "daily":
+            # the value is yesterday's summary even though the service is up
+            if age < 1800:
+                status, detail = "ok", "太阳能 · 在线（日汇总）"
+            elif age < 21600:
+                status, detail = "asleep", "太阳能 · 休眠（日汇总）"
+            else:
+                status, detail = "stale", "太阳能 · 日汇总 %s" % _ago(now - age)
+        elif age < 1800:
             status, detail = "ok", "太阳能 · 在线"
         elif age < 21600:
-            status, detail = "asleep", "太阳能 · 休眠（日志 %s）" % _ago(time.time() - age)
+            status, detail = "asleep", "太阳能 · 休眠（日志 %s）" % _ago(now - age)
         else:
-            status, detail = "stale", "太阳能 · 日志 %s" % _ago(time.time() - age)
+            status, detail = "stale", "太阳能 · 日志 %s" % _ago(now - age)
         res.update(pct=pct, status=status, detail=detail)
         _cache_put(cache, "keyboard", pct, res["detail"])
         return res

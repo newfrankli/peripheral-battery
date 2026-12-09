@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Screen capture that includes layered windows (BitBlt + CAPTUREBLT)."""
 import ctypes
+import os
 from ctypes import wintypes as W, byref
 from PIL import Image
 
@@ -33,6 +34,15 @@ g.DeleteDC.argtypes = [W.HDC]
 
 SRCCOPY = 0x00CC0020
 CAPTUREBLT = 0x40000000
+
+# Tests drop their screenshots into _debug/.  The directory is not in git, so
+# a fresh clone would make every one of them die on save(); create it as soon
+# as this module is imported.
+DEBUG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_debug")
+try:
+    os.makedirs(DEBUG_DIR, exist_ok=True)
+except Exception:
+    pass
 
 
 class _BIH(ctypes.Structure):
@@ -85,3 +95,4 @@ if __name__ == "__main__":
     img, ok = grab()
     print("bitblt", ok, img.size)
     img.save("shot_full.png")
+

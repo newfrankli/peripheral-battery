@@ -30,7 +30,7 @@
 |---|---|---|
 | 鼠标 | 狼蛛 V3 SE | Compx HID 厂商协议（VID `3554` / PID `F5D5`，`0x04` 电量命令） |
 | 耳机 | iKF 影刺 Pro | Jieli LinkCodec HID 协议（VID `38B1` / PID `3418`） |
-| 键盘 | 罗技 K750（太阳能） | 只读罗技 Solar 服务的日志，取 daily 汇总行 |
+| 键盘 | 罗技 K750（太阳能） | 只读罗技 Solar 服务的日志：优先取 detailed 日志里最近的实时电量，没有才回退到 daily 汇总行 |
 | 手柄 | 墨将 烈风 | BIGBIG WON 厂商协议（VID `413D`，usage page `0xFF7A`），XInput 兜底 |
 
 > 其他型号大概率不能直接用，但结构是通用的：在 `collectors.py` 里照着现有采集器加一个函数，再在 `NAMES` / 设置界面里加一项即可。
@@ -124,7 +124,7 @@ python -m PyInstaller --noconfirm --clean periph_battery.spec
 | `version_info.txt` | exe 版本资源 |
 | `app.ico` | 程序 / 托盘图标 |
 | `使用说明.txt` | 面向使用者的简要说明 |
-| `test_*.py` | 回归测试（设置、锁定、任务栏、托盘、菜单、缓存、压力） |
+| `test_*.py` | 回归测试（设置、锁定、任务栏、托盘、菜单、缓存、键盘数据源、压力） |
 | `verify.py` / `shot.py` | 无人值守验收脚本与截图工具 |
 | `run_all_tests.bat` | 一键跑全部回归测试 |
 | `docs/验收报告.md` | 开发阶段的验收记录与技术细节 |
