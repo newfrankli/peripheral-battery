@@ -39,9 +39,15 @@
 
 ### 直接使用（推荐）
 
-从 [Releases](https://github.com/newfrankli/peripheral-battery/releases) 下载 `外设电量.exe`，双击运行即可，不需要安装 Python。
+从 [Releases](https://github.com/newfrankli/peripheral-battery/releases) 下载：
 
-exe 没有数字签名，首次运行时 Windows SmartScreen 可能提示"Windows 已保护你的电脑"，点 **更多信息 → 仍要运行**。
+| 文件 | 说明 |
+|---|---|
+| `PeriphBattery-v1.0.0.exe` | 单文件，双击即用，不需要安装 Python |
+| `PeriphBattery-v1.0.0.zip` | exe + 使用说明 |
+| `Instructions-zh.txt` | 纯文本使用说明 |
+
+exe 没有数字签名，首次运行时 Windows SmartScreen 可能提示“Windows 已保护你的电脑”，点 **更多信息 → 仍要运行**。
 
 ### 从源码运行
 
