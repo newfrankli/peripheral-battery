@@ -269,10 +269,12 @@ def collect_headset(records, cache):
     cands = [r for r in records if r["vid"] == 0x38B1 and r["pid"] == 0x3418
              and r["input_len"] >= 64 and r["output_len"] >= 64]
     if not cands:
+        res.update(status="noplug", detail="未检测到 2.4G 接收器")
         return res
     # prefer FF00, then FF02
     cands.sort(key=lambda r: (r["usage_page"] != 0xFF00, r["input_len"]))
     got = None
+    wrote = False
     for rec in cands[:3]:
         try:
             with lib_hid.HidDevice(rec["path"], write=True) as dev:
@@ -282,6 +284,7 @@ def collect_headset(records, cache):
                 req = list(IKF_REQUEST) + [0] * (64 - len(IKF_REQUEST))
                 if not dev.write_output(req[:64]):
                     continue
+                wrote = True
                 for _ in range(8):
                     data = dev.read_input(rec["input_len"], 160)
                     if not data:
@@ -300,12 +303,23 @@ def collect_headset(records, cache):
                    detail="2.4G 无线")
         _cache_put(cache, "headset", pct, res["detail"])
         return res
+    # Distinguish the two failure modes, because the fix is completely
+    # different: a dead vendor channel needs a physical replug, while a
+    # powered-off headset just needs to be switched on.  The audio endpoint
+    # stays healthy in the first case, which is why it looks like nothing
+    # is wrong.
+    if not wrote:
+        status = "dead"
+        why = "接收器无响应，请拔插 2.4G 接收器"
+    else:
+        status = "offline"
+        why = "耳机未连接或已关机"
     c = _cache_get(cache, "headset")
     if c:
-        res.update(pct=c["pct"], status="offline",
-                   detail="未收到回复（%s）" % _ago(c["ts"]))
+        res.update(pct=c["pct"], status=status,
+                   detail="%s（上次 %s）" % (why, _ago(c["ts"])))
     else:
-        res.update(status="offline", detail="未收到回复")
+        res.update(status=status, detail=why)
     return res
 
 

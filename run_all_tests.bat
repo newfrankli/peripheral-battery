@@ -9,7 +9,7 @@ if not exist "%PY%" set PY=python
 set FAILED=0
 set PASSED=0
 
-for %%t in (test_settings.py test_lock.py test_taskbar.py test_stress.py test_menu.py test_menu_real.py test_cache.py test_tray.py test_keyboard.py) do (
+for %%t in (test_settings.py test_lock.py test_taskbar.py test_stress.py test_menu.py test_menu_real.py test_cache.py test_tray.py test_keyboard.py test_headset.py) do (
   echo.
   echo ================================================================
   echo   %%t

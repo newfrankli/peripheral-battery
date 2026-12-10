@@ -156,7 +156,9 @@ class App:
             # it sooner so its first real reading is captured immediately and
             # cached, instead of showing "—" until the next full interval.
             interval = self._poll_seconds()
-            if any(it.get("pct") is None for it in items):
+            if any(it.get("pct") is None
+                   or it.get("status") in ("dead", "noplug")
+                   for it in items):
                 interval = min(interval, 10)
             deadline = time.time() + interval
             while not self.stop_evt.is_set():

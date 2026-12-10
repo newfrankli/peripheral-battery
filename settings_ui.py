@@ -228,7 +228,8 @@ class SettingsDialog:
             st = it.get("status")
             word = {"ok": "正常", "charging": "充电中", "asleep": "休眠",
                     "offline": "离线", "missing": "未连接", "stale": "缓存",
-                    "wired": "有线", "error": "错误"}.get(st, st or "")
+                    "wired": "有线", "error": "错误",
+                    "dead": "接收器异常", "noplug": "无接收器"}.get(st, st or "")
             if pct is None:
                 text = word or "—"
             else:
