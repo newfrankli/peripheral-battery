@@ -101,6 +101,7 @@ class App:
             on_quit=lambda: self.q.put(("quit", "user")),
         )
         self._last_flag_check = 0.0
+        self._started_at = time.time()
 
     # -- lifecycle -----------------------------------------------------
     def start(self):
@@ -142,6 +143,10 @@ class App:
                 return 30
 
     def _collector_loop(self):
+        # At logon the USB stack may still be enumerating the dongle; asking
+        # for a report in the first second is the classic way to get a
+        # spurious "dead dongle" that only a replug seems to fix.
+        self.stop_evt.wait(3.0)
         while not self.stop_evt.is_set():
             try:
                 items = collectors.collect_all(self._enabled_map())
@@ -186,6 +191,14 @@ class App:
         self.root.after(120, self._poll_queue)
 
     def _on_items(self, items):
+        # Give the receiver a grace period after launch: the dongle needs a
+        # few seconds to settle, and shouting "please replug" during boot is
+        # both wrong and alarming.  It still reports the cached reading.
+        if time.time() - self._started_at < 90:
+            for it in items:
+                if it.get("status") == "dead":
+                    it["status"] = "starting"
+                    it["detail"] = "接收器初始化中…"
         with self._cfg_lock:
             cfg = self.cfg
             dev = cfg.get("devices", {})

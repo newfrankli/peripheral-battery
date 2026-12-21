@@ -263,6 +263,48 @@ def _parse_ikf(frame):
     return None
 
 
+def _ikf_query(rec, attempts=3):
+    """Ask one HID collection for the headset battery.
+
+    Returns (state, pct, charging, err) where state is
+      'ok'      got a real reading
+      'nowrite' this collection has no usable output report
+      'noreply' the write went through but the headset stayed silent
+    """
+    last_err = 0
+    for attempt in range(attempts):
+        try:
+            with lib_hid.HidDevice(rec["path"], write=True) as dev:
+                # flush stale reports; this also nudges a dongle that fell
+                # into USB selective suspend back to D0
+                for _ in range(3):
+                    dev.read_input(rec["input_len"], 15)
+                req = list(IKF_REQUEST) + [0] * (64 - len(IKF_REQUEST))
+                if not dev.write_output(req[:64]):
+                    last_err = getattr(dev, "last_error", 0)
+                    # ERROR_INVALID_FUNCTION / ERROR_INVALID_PARAMETER mean
+                    # this collection simply has no output report; retrying
+                    # only wakes the dongle for nothing.
+                    if last_err in (1, 87):
+                        return ("nowrite", None, False, last_err)
+                else:
+                    for _ in range(8):
+                        data = dev.read_input(rec["input_len"], 160)
+                        if not data:
+                            continue
+                        p = _parse_ikf(data)
+                        if p and 0 <= p[0] <= 100:
+                            return ("ok", p[0], p[1], 0)
+                    return ("noreply", None, False, 0)
+        except Exception as e:
+            last_err = getattr(e, "winerror", 0) or last_err
+        if attempt + 1 < attempts:
+            # Device may still be coming up after boot / resume.  A short
+            # pause plus a fresh handle is usually enough to recover.
+            time.sleep(0.2)
+    return ("nowrite", None, False, last_err)
+
+
 def collect_headset(records, cache):
     res = {"id": "headset", "name": "iKF 影刺 Pro", "pct": None,
            "status": "missing", "detail": "", "source": "ikf"}
@@ -271,32 +313,18 @@ def collect_headset(records, cache):
     if not cands:
         res.update(status="noplug", detail="未检测到 2.4G 接收器")
         return res
-    # prefer FF00, then FF02
+    # FF00 is the writable vendor collection; FF02 also advertises 64-byte
+    # reports but has no output report at all (write fails with err 1).
     cands.sort(key=lambda r: (r["usage_page"] != 0xFF00, r["input_len"]))
     got = None
     wrote = False
     for rec in cands[:3]:
-        try:
-            with lib_hid.HidDevice(rec["path"], write=True) as dev:
-                # flush stale reports
-                for _ in range(3):
-                    dev.read_input(rec["input_len"], 15)
-                req = list(IKF_REQUEST) + [0] * (64 - len(IKF_REQUEST))
-                if not dev.write_output(req[:64]):
-                    continue
-                wrote = True
-                for _ in range(8):
-                    data = dev.read_input(rec["input_len"], 160)
-                    if not data:
-                        continue
-                    p = _parse_ikf(data)
-                    if p and 0 <= p[0] <= 100:
-                        got = p
-                        break
-                if got:
-                    break
-        except Exception:
-            continue
+        state, pct, charging, _err = _ikf_query(rec)
+        if state == "ok":
+            got = (pct, charging)
+            break
+        if state == "noreply":
+            wrote = True
     if got:
         pct, charging = got
         res.update(pct=pct, status="charging" if charging else "ok",

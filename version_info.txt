@@ -17,12 +17,12 @@ VSVersionInfo(
         '080404b0',
         [StringStruct('CompanyName', '外设电量'),
          StringStruct('FileDescription', '无线外设电量监控'),
-         StringStruct('FileVersion', '1.0.2.0'),
+         StringStruct('FileVersion', '1.0.3.0'),
          StringStruct('InternalName', 'PeriphBattery'),
          StringStruct('LegalCopyright', ''),
          StringStruct('OriginalFilename', '外设电量.exe'),
          StringStruct('ProductName', '外设电量'),
-         StringStruct('ProductVersion', '1.0.2.0')])
+         StringStruct('ProductVersion', '1.0.3.0')])
     ]),
     VarFileInfo([VarStruct('Translation', [0x0804, 1200])])
   ]

@@ -262,7 +262,7 @@ def _font(names, size):
 
 def _is_stale(item):
     return item.get("status") in ("offline", "missing", "asleep", "stale",
-                                  "error", "dead", "noplug")
+                                  "error", "dead", "noplug", "starting")
 
 
 def _ring_color(item):
@@ -287,7 +287,7 @@ def _status_suffix(item):
     return {"charging": "充电", "wired": "有线", "asleep": "休眠",
             "offline": "离线", "missing": "未连接", "stale": "缓存",
             "error": "错误", "dead": "接收器异常",
-            "noplug": "无接收器"}.get(st, "")
+            "noplug": "无接收器", "starting": "初始化中"}.get(st, "")
 
 
 def _fit_text(draw, text, font, max_w):

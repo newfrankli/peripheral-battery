@@ -11,6 +11,7 @@ build/
 dist/
 *.exe
 *.zip
+Instructions-zh.txt
 
 # Runtime / test artifacts
 *.log

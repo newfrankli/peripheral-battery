@@ -224,6 +224,10 @@ class HidDevice:
             self.hw = _open(path, GENERIC_READ)
         self.hr = _open(path, GENERIC_READ, FILE_FLAG_OVERLAPPED)
         self._event = None
+        # Win32 error from the last write_output(); 0 means success.  Callers
+        # use it to tell "this collection cannot be written" (1/87) from
+        # "the device is not ready right now" (31/1167, e.g. after resume).
+        self.last_error = 0
 
     def __enter__(self):
         return self
@@ -244,11 +248,17 @@ class HidDevice:
     # -- reports -------------------------------------------------------
     def write_output(self, data):
         if not self.hw:
+            self.last_error = 6          # ERROR_INVALID_HANDLE
             return False
         buf = (c_ubyte * len(data))(*data)
         got = DWORD(0)
+        ctypes.set_last_error(0)
         ok = k32.WriteFile(self.hw, buf, len(data), byref(got), None)
-        return bool(ok) and got.value == len(data)
+        if not ok:
+            self.last_error = ctypes.get_last_error()
+            return False
+        self.last_error = 0
+        return got.value == len(data)
 
     def read_input(self, size, timeout_ms=300):
         if not self.hr:

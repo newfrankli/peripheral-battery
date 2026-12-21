@@ -83,6 +83,40 @@ r = c.collect_headset([REAL], {})
 check("status=ok", r["status"] == "ok", r["status"])
 check("读到 42%", r["pct"] == 42, str(r["pct"]))
 
+print("[5] 开机未就绪：第一次写失败，重试后恢复 -> ok，不报拔插")
+class SlowWake(Replies):
+    tries = 0
+
+    def write_output(self, data):
+        SlowWake.tries += 1
+        if SlowWake.tries == 1:
+            self.last_error = 31      # ERROR_GEN_FAILURE: device not ready yet
+            return False
+        return True
+
+
+c.lib_hid.HidDevice = SlowWake
+r = c.collect_headset([REAL], {})
+check("重试后恢复", r["status"] == "ok", r["status"])
+check("读到 42%", r["pct"] == 42, str(r["pct"]))
+check("确实重试过", SlowWake.tries >= 2, str(SlowWake.tries))
+check("没有喊拔插", "拔插" not in r.get("detail", ""), r.get("detail"))
+
+print("[6] 不可写集合(错误码 1)不浪费时间重试")
+class NoOutputReport(NoWrite):
+    calls = 0
+
+    def write_output(self, data):
+        NoOutputReport.calls += 1
+        self.last_error = 1           # ERROR_INVALID_FUNCTION
+        return False
+
+
+c.lib_hid.HidDevice = NoOutputReport
+r = c.collect_headset([REAL], {})
+check("判定 dead", r["status"] == "dead", r["status"])
+check("只试一次", NoOutputReport.calls == 1, str(NoOutputReport.calls))
+
 c.lib_hid.HidDevice = real_dev
 
 print("")
