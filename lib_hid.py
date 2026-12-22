@@ -132,6 +132,7 @@ GENERIC_WRITE = 0x40000000
 FILE_FLAG_OVERLAPPED = 0x40000000
 INVALID_HANDLE = 0xFFFFFFFFFFFFFFFF
 ERROR_IO_PENDING = 997
+ERROR_NOT_FOUND = 1168        # CancelIoEx: the request has already finished
 DIGCF_PRESENT = 0x02
 DIGCF_DEVICEINTERFACE = 0x10
 
@@ -217,6 +218,10 @@ def enumerate_hid():
 class HidDevice:
     """A HID collection opened with one synchronous handle and one overlapped read handle."""
 
+    # How long to wait for the kernel to confirm a timed-out read really is
+    # finished before we give up on the handle.
+    CANCEL_TIMEOUT_MS = 2000
+
     def __init__(self, path, write=True):
         self.path = path
         self.hw = _open(path, GENERIC_READ | GENERIC_WRITE) if write else None
@@ -224,6 +229,10 @@ class HidDevice:
             self.hw = _open(path, GENERIC_READ)
         self.hr = _open(path, GENERIC_READ, FILE_FLAG_OVERLAPPED)
         self._event = None
+        # Buffers whose I/O could not be confirmed as finished.  They must
+        # stay alive: the driver may still write into them.
+        self._stuck = []
+        self._read_broken = False
         # Win32 error from the last write_output(); 0 means success.  Callers
         # use it to tell "this collection cannot be written" (1/87) from
         # "the device is not ready right now" (31/1167, e.g. after resume).
@@ -236,6 +245,14 @@ class HidDevice:
         self.close()
 
     def close(self):
+        # A still-pending read must not have its OVERLAPPED (and its event)
+        # freed underneath the driver, so give those requests one last chance
+        # to come back before the handles go away.
+        for _ov, _buf, ev in self._stuck:
+            try:
+                k32.WaitForSingleObject(ev, 1000)
+            except Exception:
+                pass
         if self._event:
             k32.CloseHandle(self._event)
             self._event = None
@@ -261,10 +278,12 @@ class HidDevice:
         return got.value == len(data)
 
     def read_input(self, size, timeout_ms=300):
-        if not self.hr:
+        if not self.hr or self._read_broken:
             return None
         if not self._event:
             self._event = k32.CreateEventW(None, True, False, None)
+            if not self._event:
+                return None
         ev = self._event
         ov = OVERLAPPED()
         ov.hEvent = ev
@@ -272,19 +291,41 @@ class HidDevice:
         got = DWORD(0)
         k32.ResetEvent(ev)
         ok = k32.ReadFile(self.hr, buf, size, byref(got), byref(ov))
-        if not ok:
-            if ctypes.get_last_error() != ERROR_IO_PENDING:
-                return None
-            if k32.WaitForSingleObject(ev, timeout_ms) != 0:
-                k32.CancelIoEx(self.hr, byref(ov))
-                return None
+        if ok:
+            # Completed synchronously; the event is not used.
+            return bytes(buf[:got.value]) if got.value else None
+        if ctypes.get_last_error() != ERROR_IO_PENDING:
+            return None
+        if k32.WaitForSingleObject(ev, timeout_ms) == 0:
             if not k32.GetOverlappedResult(self.hr, byref(ov), byref(got), False):
                 return None
-        else:
-            k32.GetOverlappedResult(self.hr, byref(ov), byref(got), False)
-        if not got.value:
+            return bytes(buf[:got.value]) if got.value else None
+        # Timed out.  CancelIoEx only *asks* the driver to stop: the request
+        # still owns `ov` and `buf`, and the shared event is still attached to
+        # it.  Wait until the kernel confirms completion before those locals
+        # go out of scope or the next read resets the event.
+        if not k32.CancelIoEx(self.hr, byref(ov)):
+            err = ctypes.get_last_error()
+            if err != ERROR_NOT_FOUND:
+                # No cancellation and no completion signal: the handle is not
+                # safe to reuse.  Park the buffers and stop reading from it.
+                self._stuck.append((ov, buf, ev))
+                self._read_broken = True
+                return None
+            # ERROR_NOT_FOUND: it finished between the timeout and the cancel,
+            # so the event is already (or about to be) signalled.
+        if k32.WaitForSingleObject(ev, self.CANCEL_TIMEOUT_MS) != 0:
+            # Still not back.  Keep the request alive instead of freeing it,
+            # and do not reuse this handle for further reads.
+            self._stuck.append((ov, buf, ev))
+            self._read_broken = True
             return None
-        return bytes(buf[:got.value])
+        # Cancelled -- or it completed in the race with the cancel request, in
+        # which case the report is still worth returning.
+        if k32.GetOverlappedResult(self.hr, byref(ov), byref(got), False) \
+                and got.value:
+            return bytes(buf[:got.value])
+        return None
 
     def get_feature(self, report_id, size):
         h = self.hw or self.hr

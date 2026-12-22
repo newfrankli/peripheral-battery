@@ -52,11 +52,165 @@ def _deep_merge(base, upd):
     return out
 
 
+_NO_CHANGE = object()
+
+
+def _diff(base, new):
+    if isinstance(base, dict) and isinstance(new, dict):
+        out = {}
+        for k, v in new.items():
+            if k not in base:
+                out[k] = copy.deepcopy(v)
+                continue
+            d = _diff(base[k], v)
+            if d is not _NO_CHANGE:
+                out[k] = d
+        return out if out else _NO_CHANGE
+    if isinstance(base, (int, float)) and isinstance(new, (int, float)) \
+            and not isinstance(base, bool) and not isinstance(new, bool):
+        return _NO_CHANGE if float(base) == float(new) else copy.deepcopy(new)
+    if type(base) is not type(new):
+        return copy.deepcopy(new)
+    if base != new:
+        return copy.deepcopy(new)
+    return _NO_CHANGE
+
+
+def diff(base, new):
+    """Return only the fields that differ from ``base``.
+
+    The settings dialog opens with a snapshot that can already be stale: a
+    drag or a tray toggle may have changed the live config while the window
+    was open.  Sending the delta -- and merging it in the main thread --
+    keeps those newer values instead of restoring the old snapshot."""
+    d = _diff(base or {}, new or {})
+    return {} if d is _NO_CHANGE else d
+
+
+def apply_patch(patch):
+    """Merge ``patch`` into the config file and return the merged result.
+
+    The running app does this against its in-memory copy under a lock; this
+    helper is for scripts and tests that only have the file."""
+    merged = validate(_deep_merge(load(), patch or {}))
+    save(merged)
+    return merged
+
+
+# -- validation ------------------------------------------------------------
+# A hand-edited config.json may be valid JSON but still carry wrong types
+# ("widget": null, "devices": [], "poll_seconds": "soon").  Every field is
+# checked here; a bad value falls back to its default while the rest of the
+# file is kept.
+
+def _as_bool(v, default):
+    return v if isinstance(v, bool) else default
+
+
+def _as_int(v, default, lo=None, hi=None):
+    if isinstance(v, bool) or v is None:
+        return default
+    try:
+        n = int(v)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if lo is not None and n < lo:
+        n = lo
+    if hi is not None and n > hi:
+        n = hi
+    return n
+
+
+def _as_float(v, default, lo=None, hi=None):
+    if isinstance(v, bool) or v is None:
+        return default
+    try:
+        n = float(v)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if n != n or n in (float("inf"), float("-inf")):
+        return default
+    if lo is not None and n < lo:
+        n = lo
+    if hi is not None and n > hi:
+        n = hi
+    return n
+
+
+def _as_coord(v):
+    """Window coordinates: integer or None (None = default position).
+
+    Negative values are valid: a monitor to the left of the primary one
+    lives at x < 0 and must not be clamped away."""
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        return int(v)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _validate_devices(v):
+    out = copy.deepcopy(DEFAULTS["devices"])
+    if not isinstance(v, dict):
+        return out
+    for key, item in out.items():
+        src = v.get(key)
+        if not isinstance(src, dict):
+            continue
+        item["enabled"] = _as_bool(src.get("enabled"), item["enabled"])
+        label = src.get("label")
+        if isinstance(label, str) and label.strip() and len(label.strip()) <= 40:
+            item["label"] = label.strip()
+    return out
+
+
+def _validate_widget(v):
+    out = copy.deepcopy(DEFAULTS["widget"])
+    if not isinstance(v, dict):
+        return out
+    for key in ("enabled", "locked", "embed", "show_labels", "show_ring"):
+        out[key] = _as_bool(v.get(key), out[key])
+    out["x"] = _as_coord(v.get("x"))
+    out["y"] = _as_coord(v.get("y"))
+    out["scale"] = round(_as_float(v.get("scale"), out["scale"], 0.5, 3.0), 2)
+    out["opacity"] = round(_as_float(v.get("opacity"), out["opacity"], 0.1, 1.0), 2)
+    if v.get("orientation") in ("row", "column"):
+        out["orientation"] = v["orientation"]
+    return out
+
+
+def _validate_taskbar(v):
+    out = copy.deepcopy(DEFAULTS["taskbar"])
+    if not isinstance(v, dict):
+        return out
+    for key in ("enabled", "locked"):
+        out[key] = _as_bool(v.get(key), out[key])
+    out["x"] = _as_coord(v.get("x"))
+    out["y"] = _as_coord(v.get("y"))
+    out["scale"] = round(_as_float(v.get("scale"), out["scale"], 0.5, 3.0), 2)
+    return out
+
+
+def validate(cfg):
+    """Return a fully typed config built from ``cfg`` (never raises)."""
+    if not isinstance(cfg, dict):
+        return copy.deepcopy(DEFAULTS)
+    return {
+        "devices": _validate_devices(cfg.get("devices")),
+        "widget": _validate_widget(cfg.get("widget")),
+        "taskbar": _validate_taskbar(cfg.get("taskbar")),
+        "poll_seconds": _as_int(cfg.get("poll_seconds"),
+                                DEFAULTS["poll_seconds"], 10, 3600),
+        "autostart": _as_bool(cfg.get("autostart"), DEFAULTS["autostart"]),
+    }
+
+
 def load():
     try:
         with open(CONFIG_PATH, "r", encoding="utf-8") as f:
             data = json.load(f)
-        return _deep_merge(DEFAULTS, data)
+        return validate(_deep_merge(DEFAULTS, data))
     except Exception:
         return copy.deepcopy(DEFAULTS)
 
@@ -123,48 +277,19 @@ def _pythonw():
     return pyw if os.path.exists(pyw) else sys.executable
 
 
-def set_autostart(enable: bool):
-    """Register a logon scheduled task.
+def _remove_legacy_entries():
+    """Drop the Run key and Startup shortcut (both raise the consent toast).
 
-    The Run key and the Startup folder both make Windows 11 raise a
-    "new startup app" consent toast, so a logon task is used instead.
-    """
+    Only called after the scheduled task really changed state, so a failed
+    registration cannot leave the user with no autostart at all."""
     import subprocess
-    app = app_entry()
-    frozen_or_exe = is_frozen() or app.lower().endswith(".exe")
-    pyw = app if frozen_or_exe else _pythonw()
-    work = os.path.dirname(app)
-    if enable:
-        exe = pyw.replace("'", "''")
-        wd = work.replace("'", "''")
-        if frozen_or_exe:
-            # the exe IS the task action; there is no script argument
-            action = ("New-ScheduledTaskAction -Execute '%s' "
-                      "-WorkingDirectory '%s'" % (exe, wd))
-        else:
-            action = ("New-ScheduledTaskAction -Execute '%s' -Argument '\"%s\"' "
-                      "-WorkingDirectory '%s'"
-                      % (exe, app.replace("'", "''"), wd))
-        ps = (
-            "$a=%s;"
-            "$t=New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME;"
-            "$s=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries "
-            "-DontStopIfGoingOnBatteries -StartWhenAvailable "
-            "-ExecutionTimeLimit ([TimeSpan]::Zero);"
-            "Register-ScheduledTask -TaskName '%s' -Action $a -Trigger $t "
-            "-Settings $s -Description '外设电量监控' -Force | Out-Null"
-            % (action, TASK_NAME))
-    else:
-        ps = "Unregister-ScheduledTask -TaskName '%s' -Confirm:$false " \
-             "-ErrorAction SilentlyContinue" % TASK_NAME
-    subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
-                    "-Command", ps], capture_output=True,
-                   creationflags=0x08000000)
-    # never leave a Run-key entry behind (it causes the consent toast)
-    subprocess.run(["reg", "delete",
-                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                    "/v", APP_ID, "/f"],
-                   capture_output=True, creationflags=0x08000000)
+    try:
+        subprocess.run(["reg", "delete",
+                        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                        "/v", APP_ID, "/f"],
+                       capture_output=True, creationflags=0x08000000)
+    except Exception:
+        pass
     try:
         lnk = _startup_lnk()
         if os.path.exists(lnk):
@@ -173,8 +298,67 @@ def set_autostart(enable: bool):
         pass
 
 
+def set_autostart(enable: bool) -> bool:
+    """Register/remove the logon scheduled task.
+
+    The Run key and the Startup folder both make Windows 11 raise a
+    "new startup app" consent toast, so a logon task is used instead.
+
+    Returns True only when the system state really matches the request: the
+    command's exit code is checked *and* the task is queried back.
+    """
+    import subprocess
+    enable = bool(enable)
+    app = app_entry()
+    frozen_or_exe = is_frozen() or app.lower().endswith(".exe")
+    pyw = app if frozen_or_exe else _pythonw()
+    work = os.path.dirname(app)
+    try:
+        if enable:
+            exe = pyw.replace("'", "''")
+            wd = work.replace("'", "''")
+            if frozen_or_exe:
+                # the exe IS the task action; there is no script argument
+                action = ("New-ScheduledTaskAction -Execute '%s' "
+                          "-WorkingDirectory '%s'" % (exe, wd))
+            else:
+                action = ("New-ScheduledTaskAction -Execute '%s' -Argument '\"%s\"' "
+                          "-WorkingDirectory '%s'"
+                          % (exe, app.replace("'", "''"), wd))
+            ps = (
+                "$a=%s;"
+                "$t=New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME;"
+                "$s=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries "
+                "-DontStopIfGoingOnBatteries -StartWhenAvailable "
+                "-ExecutionTimeLimit ([TimeSpan]::Zero);"
+                "Register-ScheduledTask -TaskName '%s' -Action $a -Trigger $t "
+                "-Settings $s -Description '外设电量监控' -Force | Out-Null"
+                % (action, TASK_NAME))
+            r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy",
+                                "Bypass", "-Command", ps],
+                               capture_output=True, creationflags=0x08000000)
+            if r.returncode != 0 or not is_autostart():
+                return False
+            _remove_legacy_entries()
+            return True
+        ps = ("Unregister-ScheduledTask -TaskName '%s' -Confirm:$false "
+              "-ErrorAction SilentlyContinue" % TASK_NAME)
+        subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                        "-Command", ps], capture_output=True,
+                       creationflags=0x08000000)
+        if is_autostart():
+            return False
+        _remove_legacy_entries()
+        return True
+    except Exception:
+        return False
+
+
 def is_autostart():
     import subprocess
-    r = subprocess.run(["schtasks", "/Query", "/TN", TASK_NAME],
-                       capture_output=True, creationflags=0x08000000)
+    try:
+        r = subprocess.run(["schtasks", "/Query", "/TN", TASK_NAME],
+                           capture_output=True, creationflags=0x08000000)
+    except Exception:
+        return False
     return r.returncode == 0

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+import copy
 import math
 import os
 import sys
@@ -190,6 +191,9 @@ NIM_DELETE = 2
 NIF_MESSAGE = 1
 NIF_ICON = 2
 NIF_TIP = 4
+NIF_INFO = 0x10
+NIIF_INFO = 0x00000001
+NIIF_WARNING = 0x00000002
 TPM_RETURNCMD = 0x0100
 TPM_RIGHTBUTTON = 0x0002
 WM_CONTEXTMENU = 0x007B
@@ -1104,6 +1108,9 @@ class MonitorUI(threading.Thread):
             user32.PostMessageW(self.dw.hwnd, WM_APP_DATA, 0, 0)
 
     def apply_config(self, cfg):
+        # Take a private copy: the caller (main thread) keeps editing its own
+        # dict, and this thread must never see those writes half-applied.
+        cfg = copy.deepcopy(cfg)
         with self._mtx:
             self.cfg = cfg
             self._pending_cfg = cfg
@@ -1238,6 +1245,21 @@ class MonitorUI(threading.Thread):
         try:
             self._nid.uFlags = NIF_TIP
             self._nid.szTip = tip[:127]
+            shell32.Shell_NotifyIconW(NIM_MODIFY, byref(self._nid))
+        except Exception:
+            pass
+
+    def notify(self, text, title="外设电量", warning=False):
+        """Tray balloon for errors the user should see even with the
+        settings window closed (e.g. a config file that cannot be saved)."""
+        if not self._tray_added or not self._nid:
+            return
+        try:
+            self._nid.uFlags = NIF_INFO
+            self._nid.szInfo = str(text)[:255]
+            self._nid.szInfoTitle = str(title)[:63]
+            self._nid.dwInfoFlags = NIIF_WARNING if warning else NIIF_INFO
+            self._nid.uVersion = 6000       # shared slot: balloon timeout
             shell32.Shell_NotifyIconW(NIM_MODIFY, byref(self._nid))
         except Exception:
             pass
@@ -1431,11 +1453,22 @@ class MonitorUI(threading.Thread):
     _pos = (0, 0)
 
     def _on_drag(self, x, y):
-        self.cfg.setdefault("widget", {})["x"] = int(x)
-        self.cfg["widget"]["y"] = int(y)
-        self._pos = (int(x), int(y))
-        if self.cb.get("save"):
-            self.cb["save"](self.cfg)
+        """The user finished dragging: hand the new position to the main
+        thread, which owns the config.  This thread only keeps its own copy
+        in sync for the next paint."""
+        x, y = int(x), int(y)
+        self._pos = (x, y)
+        with self._mtx:
+            wc = self.cfg.setdefault("widget", {})
+            if wc.get("x") == x and wc.get("y") == y:
+                return
+            wc["x"], wc["y"] = x, y
+            snap = copy.deepcopy(self.cfg)
+        cb = self.cb.get("move") or self.cb.get("save")
+        if cb:
+            # Only the moved coordinates: the main thread merges them into
+            # the live config, so a concurrent settings save cannot undo it.
+            cb({"widget": {"x": x, "y": y}})
 
     def _applied_cfg(self):
         with self._mtx:
@@ -1478,36 +1511,59 @@ class MonitorUI(threading.Thread):
         self._command(cmd)
 
     def _command(self, cmd):
+        """Handle one menu choice.
+
+        Only a real configuration change is saved; opening the settings,
+        refreshing and quitting must not touch the disk."""
         if not cmd:
             return
-        wc = self.cfg.setdefault("widget", {})
-        tc = self.cfg.setdefault("taskbar", {})
         if cmd == CMD_SETTINGS:
-            if self.cb.get("settings"):
-                self.cb["settings"]()
-        elif cmd == CMD_LOCK:
-            wc["locked"] = not wc.get("locked", True)
-            self.dw.draggable = not wc["locked"]
-            self.dw.set_click_through(_click_through_for(wc["locked"]))
-            self.dw.set_desktop_layer(wc["locked"])
-            if self.cb.get("save"):
-                self.cb["save"](self.cfg)
-        elif cmd == CMD_WIDGET:
-            wc["enabled"] = not wc.get("enabled", True)
-            self.dw.show(wc["enabled"])
-        elif cmd == CMD_TASKBAR:
-            tc["enabled"] = not tc.get("enabled", False)
-            self._place_taskbar()
-        elif cmd == CMD_REFRESH:
-            if self.cb.get("refresh"):
-                self.cb["refresh"]()
-        elif cmd == CMD_QUIT:
-            if self.cb.get("quit"):
-                self.cb["quit"]()
+            cb = self.cb.get("settings")
+            if cb:
+                cb()
+            return
+        if cmd == CMD_REFRESH:
+            cb = self.cb.get("refresh")
+            if cb:
+                cb()
+            return
+        if cmd == CMD_QUIT:
+            cb = self.cb.get("quit")
+            if cb:
+                cb()
             self.stop()
             return
+        new = {}
+        with self._mtx:
+            wc = self.cfg.setdefault("widget", {})
+            tc = self.cfg.setdefault("taskbar", {})
+            if cmd == CMD_LOCK:
+                wc["locked"] = bool(not wc.get("locked", True))
+                new["locked"] = wc["locked"]
+                patch = {"widget": {"locked": wc["locked"]}}
+            elif cmd == CMD_WIDGET:
+                wc["enabled"] = bool(not wc.get("enabled", True))
+                new["enabled"] = wc["enabled"]
+                patch = {"widget": {"enabled": wc["enabled"]}}
+            elif cmd == CMD_TASKBAR:
+                tc["enabled"] = bool(not tc.get("enabled", False))
+                new["taskbar"] = tc["enabled"]
+                patch = {"taskbar": {"enabled": tc["enabled"]}}
+            else:
+                return
+        # Local feedback first, so the change is visible immediately even
+        # though the config round-trip happens on the main thread.
+        if self.dw:
+            if "locked" in new:
+                self.dw.draggable = not new["locked"]
+                self.dw.set_click_through(_click_through_for(new["locked"]))
+                self.dw.set_desktop_layer(new["locked"])
+            if "enabled" in new:
+                self.dw.show(new["enabled"])
+        if "taskbar" in new:
+            self._place_taskbar()
         if self.cb.get("save"):
-            self.cb["save"](self.cfg)
+            self.cb["save"](patch)
         self._refresh()
 
     def _loop(self):

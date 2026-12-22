@@ -43,8 +43,8 @@
 
 | 文件 | 说明 |
 |---|---|
-| `PeriphBattery-v1.0.4.exe` | 单文件，双击即用，不需要安装 Python |
-| `PeriphBattery-v1.0.4.zip` | exe + 使用说明 |
+| `PeriphBattery-v1.0.5.exe` | 单文件，双击即用，不需要安装 Python |
+| `PeriphBattery-v1.0.5.zip` | exe + 使用说明 |
 | `Instructions-zh.txt` | 纯文本使用说明 |
 
 exe 没有数字签名，首次运行时 Windows SmartScreen 可能提示“Windows 已保护你的电脑”，点 **更多信息 → 仍要运行**。
@@ -129,7 +129,9 @@ python -m PyInstaller --noconfirm --clean periph_battery.spec
 | `run_all_tests.bat` | 一键跑全部回归测试 |
 | `docs/验收报告.md` | 开发阶段的验收记录与技术细节 |
 
-运行时会在 `%LOCALAPPDATA%\PeriphBattery\` 下生成配置、缓存、`live.json` 和若干 `.flag` 控制文件；这些都不在仓库里。
+运行时会在 `%LOCALAPPDATA%\PeriphBattery\` 下生成配置、缓存、`live.json`、`error.log` 和若干 `.flag` 控制文件；这些都不在仓库里。
+
+`live.json` 采用临时文件 + `os.replace` 原子替换，外部脚本随时读取都能解析到完整快照；`error.log` 只记录配置保存、缓存加锁、K750 监听等失败，单文件上限 256 KB。
 
 ## 实现要点
 
@@ -146,7 +148,9 @@ python -m PyInstaller --noconfirm --clean periph_battery.spec
 run_all_tests.bat
 ```
 
-测试会启动 / 操作真实窗口并读取真实设备，需要程序正在运行、设备已连接；没有对应硬件时部分用例会跳过或显示无读数。
+大部分用例会启动 / 操作真实窗口并读取真实设备，需要程序正在运行、设备已连接；没有对应硬件时部分用例会跳过或显示无读数。
+
+`test_audit_fixes.py` 是纯离线的审计回归：不碰真实设备、不注册真实计划任务、不弹出窗口，逐项覆盖 `docs/项目审计报告.md` 的 13 个问题（HID 超时取消、消息队列容错、自启真实状态、K750 测量节奏、缓存时间戳、配置校验、退出等待、`live.json` 原子写、菜单保存次数等）。
 
 无人值守验收：
 

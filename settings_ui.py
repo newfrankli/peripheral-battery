@@ -1,9 +1,12 @@
 """Tkinter settings dialog (runs on the main thread)."""
 from __future__ import annotations
 
+import copy
 import ctypes
 import tkinter as tk
 from tkinter import ttk
+
+import config
 
 DEVICE_ORDER = ["mouse", "headset", "keyboard", "gamepad"]
 DEVICE_NAMES = {
@@ -39,6 +42,9 @@ class SettingsDialog:
         self.vars = {}
         self.items = []
         self.cfg = None
+        self._base = None       # snapshot the delta is computed against
+        self._last_quick = None
+        self.autostart_actual = False
 
     def _build(self):
         s = _dpi_scale()
@@ -164,12 +170,22 @@ class SettingsDialog:
         """Apply the taskbar strip immediately so the user sees the effect at
         once instead of having to hunt for the "保存并应用" button."""
         try:
-            cfg = self.cfg
-            tc = cfg.setdefault("taskbar", {})
-            tc["enabled"] = bool(self.vars["taskbar_enabled"].get())
-            tc["scale"] = round(float(self.vars["taskbar_scale"].get()), 2)
+            enabled = bool(self.vars["taskbar_enabled"].get())
+            scale = round(float(self.vars["taskbar_scale"].get()), 2)
+            key = (enabled, scale)
+            if key == self._last_quick:
+                return          # the scale slider fires a lot; save once
+            self._last_quick = key
+            tc = self.cfg.setdefault("taskbar", {})
+            tc["enabled"] = enabled
+            tc["scale"] = scale
             if self.on_save:
-                self.on_save(cfg)
+                # Only the taskbar group: a full snapshot would restore the
+                # values this dialog saw when it opened.
+                if self.on_save({"taskbar": {"enabled": enabled,
+                                             "scale": scale}}) is False:
+                    self._last_quick = None
+                    raise RuntimeError("配置未能写入")
             msg = ("任务栏电量已开启（停靠在任务栏空白处）" if tc["enabled"]
                    else "任务栏电量已关闭")
             self.hint.configure(text="已应用：" + msg)
@@ -189,6 +205,10 @@ class SettingsDialog:
 
     def show(self, cfg, items):
         self.cfg = cfg
+        # Keep what the dialog started from: saving sends only the difference,
+        # so changes the main thread made meanwhile (a drag, a tray toggle)
+        # survive.
+        self._base = copy.deepcopy(cfg)
         self.items = items
         if not self.win or not self.win.winfo_exists():
             self._build()
@@ -202,11 +222,16 @@ class SettingsDialog:
         self.vars["show_ring"].set(bool(wc.get("show_ring", True)))
         self.vars["scale"].set(float(wc.get("scale", 1.0)))
         tc = cfg.get("taskbar", {})
+        # Remember the values being shown, so the taskbar scale callback that
+        # fires while filling the dialog does not cause a spurious save.
+        self._last_quick = (bool(tc.get("enabled", False)),
+                            round(float(tc.get("scale", 1.0)), 2))
         self.vars["taskbar_enabled"].set(bool(tc.get("enabled", False)))
         self.vars["taskbar_scale"].set(float(tc.get("scale", 1.0)))
         self.vars["poll"].set(int(cfg.get("poll_seconds", 30)))
+        self.autostart_actual = bool(cfg.get("autostart", False))
         try:
-            self.vars["autostart"].set(bool(cfg.get("autostart", False)))
+            self.vars["autostart"].set(self.autostart_actual)
         except Exception:
             pass
         self.update_items(items)
@@ -251,13 +276,51 @@ class SettingsDialog:
         tc = cfg.setdefault("taskbar", {})
         tc["enabled"] = bool(self.vars["taskbar_enabled"].get())
         tc["scale"] = round(float(self.vars["taskbar_scale"].get()), 2)
-        cfg["poll_seconds"] = max(10, int(self.vars["poll"].get()))
-        cfg["autostart"] = bool(self.vars["autostart"].get())
-        if self.on_save:
-            self.on_save(cfg)
-        if self.on_autostart:
-            self.on_autostart(cfg["autostart"])
-        self.hint.configure(text="已保存并应用。")
+        try:
+            cfg["poll_seconds"] = max(10, int(self.vars["poll"].get()))
+        except (TypeError, ValueError):
+            cfg["poll_seconds"] = 30
+        # Send the delta, not the snapshot: the main thread merges it into
+        # the live config, which may have moved on since show().
+        patch = config.diff(self._base, cfg) if self._base is not None \
+            else copy.deepcopy(cfg)
+        applied = True
+        if self.on_save and patch:
+            try:
+                applied = self.on_save(patch) is not False
+            except Exception:
+                applied = False
+        # Only touch the scheduled task when the option really changed: a
+        # size change must not re-register the autostart every time.
+        want_auto = bool(self.vars["autostart"].get())
+        if self.on_autostart and want_auto != bool(cfg.get("autostart", False)):
+            self.on_autostart(want_auto)
+            self.hint.configure(text="已保存，正在应用开机自启…")
+        elif not patch:
+            self.hint.configure(text="没有需要保存的改动。")
+        elif applied:
+            self.hint.configure(text="已保存并应用。")
+        else:
+            self.hint.configure(text="保存失败，请查看错误日志。")
+
+    def sync_config(self, main_cfg, patch):
+        """Called by the main thread after a merge: move the baseline to the
+        truth and pull back the authoritative values for exactly the fields
+        this dialog submitted, keeping edits the user has not saved yet."""
+        self._base = copy.deepcopy(main_cfg)
+        if self.cfg is None:
+            self.cfg = copy.deepcopy(main_cfg)
+            return
+        for k, v in (patch or {}).items():
+            if isinstance(v, dict) and isinstance(self.cfg.get(k), dict):
+                for kk in v:
+                    if kk in main_cfg.get(k, {}):
+                        self.cfg[k][kk] = copy.deepcopy(main_cfg[k][kk])
+            elif k in main_cfg:
+                self.cfg[k] = copy.deepcopy(main_cfg[k])
+        tc = main_cfg.get("taskbar", {})
+        self._last_quick = (bool(tc.get("enabled", False)),
+                            round(float(tc.get("scale", 1.0)), 2))
 
     def _refresh(self):
         if self.on_refresh:
@@ -280,3 +343,24 @@ class SettingsDialog:
     def hide(self):
         if self.win and self.win.winfo_exists():
             self.win.withdraw()
+
+    # -- feedback from the main thread ----------------------------------
+    def set_note(self, text):
+        try:
+            if self.win and self.win.winfo_exists():
+                self.hint.configure(text=text)
+        except Exception:
+            pass
+
+    def set_autostart_state(self, actual):
+        """Reflect the *system's* autostart state, not the user's wish."""
+        self.autostart_actual = bool(actual)
+        if self.cfg is not None:
+            self.cfg["autostart"] = bool(actual)
+        if self._base is not None:
+            self._base["autostart"] = bool(actual)
+        try:
+            if self.win and self.win.winfo_exists():
+                self.vars["autostart"].set(bool(actual))
+        except Exception:
+            pass

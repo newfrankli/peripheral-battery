@@ -21,11 +21,34 @@ import lib_hid
 # ---------------------------------------------------------------------------
 
 STATE_DIR = os.path.join(os.environ.get("LOCALAPPDATA", r"C:\Temp"), "PeriphBattery")
+LOG_PATH = os.path.join(STATE_DIR, "error.log")
+LOG_MAX_BYTES = 256 * 1024
 
 
 def _ensure_state_dir():
     os.makedirs(STATE_DIR, exist_ok=True)
     return STATE_DIR
+
+
+def log_error(scope, exc):
+    """Append one line to the error log, keeping the file small.
+
+    Errors used to be swallowed silently, which is why a broken save looked
+    like success.  The log is capped so a repeating failure cannot fill the
+    disk."""
+    try:
+        _ensure_state_dir()
+        try:
+            if os.path.exists(LOG_PATH) and os.path.getsize(LOG_PATH) > LOG_MAX_BYTES:
+                with open(LOG_PATH, "w", encoding="utf-8") as f:
+                    f.write("(log truncated)\n")
+        except Exception:
+            pass
+        line = "%s  %s: %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), scope, exc)
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(line[:2000])
+    except Exception:
+        pass
 
 
 def _load_cache():
@@ -47,8 +70,10 @@ def _save_cache(cache):
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(cache, f, ensure_ascii=False, indent=1)
         os.replace(tmp, p)
-    except Exception:
-        pass
+        return True
+    except Exception as e:
+        log_error("cache-save", e)
+        return False
 
 
 class _CacheLock:
@@ -61,6 +86,7 @@ class _CacheLock:
     def __init__(self):
         self.path = os.path.join(_ensure_state_dir(), "last_good.lock")
         self.f = None
+        self.acquired = False
 
     def __enter__(self):
         try:
@@ -68,8 +94,11 @@ class _CacheLock:
             self.f = open(self.path, "a+b")
             self.f.seek(0)
             msvcrt.locking(self.f.fileno(), msvcrt.LK_LOCK, 1)
-        except Exception:
+            self.acquired = True
+        except Exception as e:
             self.f = None
+            self.acquired = False
+            log_error("cache-lock", e)
         return self
 
     def __exit__(self, *exc):
@@ -96,21 +125,42 @@ def _cache_get(cache, key):
     return e
 
 
-def _cache_put(cache, key, pct, detail=""):
-    entry = {"pct": int(pct), "ts": time.time(), "detail": detail}
-    cache[key] = entry
-    with _CacheLock():
-        try:
-            disk = _load_cache()
-            for k, v in disk.items():
-                if not isinstance(v, dict) or k == key:
-                    continue
-                cur = cache.get(k)
-                if not cur or v.get("ts", 0) > cur.get("ts", 0):
-                    cache[k] = v
-        except Exception:
-            pass
-        _save_cache(cache)
+def _cache_put(cache, key, pct, detail="", ts=None):
+    """Merge one reading into the shared cache.
+
+    The *collection* timestamp decides the winner -- for the entry being
+    written too, not just for the other devices.  A late write of an old log
+    row therefore cannot overwrite a newer direct reading.  If the
+    inter-process lock cannot be taken the write is skipped (and logged)
+    instead of racing another process into a corrupt file."""
+    try:
+        pct = int(pct)
+    except (TypeError, ValueError):
+        return False
+    ts = time.time() if ts is None else ts
+    try:
+        ts = float(ts)
+    except (TypeError, ValueError):
+        ts = time.time()
+    entry = {"pct": pct, "ts": ts, "detail": detail}
+    lock = _CacheLock()
+    with lock:
+        if not lock.acquired:
+            log_error("cache-lock", "lock not acquired, write skipped")
+            return False
+        disk = _load_cache()
+        merged = {k: v for k, v in disk.items() if isinstance(v, dict)}
+        for k, v in cache.items():
+            if isinstance(v, dict) and v.get("ts", 0) > merged.get(k, {}).get("ts", 0):
+                merged[k] = v
+        cur = merged.get(key)
+        if cur is None or ts >= cur.get("ts", 0):
+            merged[key] = entry
+        if not _save_cache(merged):
+            return False
+        cache.clear()
+        cache.update(merged)
+        return True
 
 
 def _pick(records, vid, pid, usage_page=None, usage=None, min_in=0, min_out=0,
@@ -364,12 +414,15 @@ K750_VID = 0x046D
 K750_PID = 0xC52B
 K750_PUSH_SUB = 0x09      # HID++ 2.0 feature index of SOLAR DASHBOARD (0x4301)
 K750_LUX_INTERVAL = 90    # ask for a light measurement this often (seconds)
+K750_RETRY_WRITE = 12     # retry a failed measurement command sooner than 90s
+K750_SILENCE_LIMIT = 20   # seconds without a report before the handle is reopened
 READ_HID = True           # tests turn this off to stay off real hardware
 
 _k750_lock = threading.Lock()
 _k750_last = {"pct": None, "state": "", "lux": None, "lux_ts": 0.0, "ts": 0.0}
 _k750_dev = 0x02          # device index, learned from the reports themselves
 _k750_thread = None
+_k750_stop = threading.Event()
 _k750_button_cb = None    # called when the Check-Light key is pressed
 
 
@@ -392,77 +445,140 @@ def get_k750_snapshot():
 def start_keyboard_watcher():
     """Start the K750 watcher early, so the Check-Light key works even before
     the first battery collection has run."""
-    if READ_HID:
-        _read_k750_push()
+    global _k750_thread
+    if not READ_HID:
+        return
+    with _k750_lock:
+        if _k750_thread is not None and _k750_thread.is_alive():
+            return
+        _k750_stop.clear()
+        _k750_thread = threading.Thread(target=_k750_watch_loop, daemon=True,
+                                        name="k750-watcher")
+        _k750_thread.start()
+
+
+def stop_keyboard_watcher(timeout=2.0):
+    """Ask the watcher to stop and give it a bounded amount of time to do so."""
+    _k750_stop.set()
+    t = _k750_thread
+    if t is not None and t.is_alive():
+        t.join(timeout)
+
+
+class _K750Watcher:
+    """Owns the keyboard handles and the light-measurement schedule.
+
+    ``next_lux`` deliberately lives here, outside the handle scope: after a
+    silent spell the receiver is reopened, and re-asking for a measurement on
+    every reconnect used to multiply the USB traffic (~5s instead of 90s).
+    Silence (no reports), read failures and a device that cannot even be
+    enumerated are now handled separately."""
+
+    def __init__(self, stop=None, clock=time.time, enumerate_fn=None,
+                 device_factory=None):
+        self.stop = stop or _k750_stop
+        self.clock = clock
+        self.enumerate_fn = enumerate_fn or lib_hid.enumerate_hid
+        self.device_factory = device_factory or (
+            lambda path, write=True: lib_hid.HidDevice(path, write=write))
+        self.next_lux = 0.0
+        self.measure_writes = 0
+        self.measure_failures = 0
+        self.enum_calls = 0
+        self.opens = 0
+        self.sleep = 0.2
+
+    def _wait(self, seconds):
+        return self.stop.wait(seconds)
+
+    def run(self):
+        global _k750_dev
+        while not self.stop.is_set():
+            try:
+                self.enum_calls += 1
+                records = self.enumerate_fn()
+                shorts = _pick(records, K750_VID, K750_PID,
+                               usage_page=0xFF00, usage=0x0001, min_in=7)
+                longs = _pick(records, K750_VID, K750_PID,
+                              usage_page=0xFF00, usage=0x0002, min_in=20)
+                if not shorts or not longs:
+                    if self._wait(5):
+                        return
+                    continue
+                sw, lr = shorts[0], longs[0]
+                with self.device_factory(sw["path"], write=True) as dev_w, \
+                        self.device_factory(lr["path"], write=False) as dev_r:
+                    self.opens += 1
+                    idle = self.clock()
+                    while not self.stop.is_set():
+                        now = self.clock()
+                        if now >= self.next_lux:
+                            if self._measure(dev_w, sw):
+                                self.next_lux = now + K750_LUX_INTERVAL
+                            else:
+                                self.next_lux = now + K750_RETRY_WRITE
+                        data = dev_r.read_input(lr["input_len"], 300)
+                        if data:
+                            idle = self.clock()
+                            self._handle_report(data)
+                        elif self.clock() - idle > K750_SILENCE_LIMIT:
+                            break       # handle went stale (receiver re-plugged?)
+            except Exception as e:
+                log_error("k750-watch", e)
+                if self._wait(2):
+                    return
+
+    def _measure(self, dev_w, sw):
+        """Ask for one light measurement (SetLightMeasure, period 1s)."""
+        try:
+            cmd = bytes([0x10, _k750_dev, K750_PUSH_SUB, 0x03, 0x01, 0x01, 0x00])
+            buf = cmd + b"\x00" * (max(0, sw["output_len"] - len(cmd)))
+            self.measure_writes += 1
+            if dev_w.write_output(buf):
+                return True
+            self.measure_failures += 1
+            return False
+        except Exception as e:
+            log_error("k750-measure", e)
+            self.measure_failures += 1
+            return False
+
+    def _handle_report(self, data):
+        global _k750_dev
+        if len(data) < 10 or data[0] != 0x11 or data[2] != K750_PUSH_SUB:
+            return
+        _k750_dev = data[1]
+        event, pct = data[3], data[4]
+        now_ts = self.clock()
+        state = data[9:].split(b"\x00", 1)[0].decode("ascii", "ignore")
+        with _k750_lock:
+            # Every solar event carries the battery level; only the
+            # measurement reply carries lux.  The command's echo (event 0x03)
+            # must be skipped: its byte 4 is max_num_of_reports, not a level.
+            if event in (0x00, 0x10, 0x20) and 0 <= pct <= 100:
+                _k750_last.update(pct=pct, state=state, ts=now_ts)
+            if event == 0x10:
+                _k750_last.update(lux=(data[5] << 8) | data[6], lux_ts=now_ts)
+        if event == 0x20:
+            # Check-Light pressed: the event carries the battery but lux=0,
+            # so measure right away and let the UI pop up immediately.
+            self.next_lux = 0.0
+            cb = _k750_button_cb
+            if cb:
+                try:
+                    cb()
+                except Exception as e:
+                    log_error("k750-button", e)
 
 
 def _k750_watch_loop():
-    """Keep the handles open, collect the keyboard's reports and ask for a
-    light measurement every so often.
+    """Thread entry point: keep the handles open, collect the keyboard's
+    reports and ask for a light measurement every ``K750_LUX_INTERVAL``.
 
     A fresh handle only sees reports sent after it was opened, and the K750
     pushes one roughly every 90s, so reopening per poll would miss most of
-    them.  A daemon thread holding the handles catches them all.  It also
-    fires SetLightMeasure: without that command the light level in the report
-    is always 0, which is the whole reason the lux used to look dead.
-    """
-    global _k750_dev
-    while True:
-        try:
-            records = lib_hid.enumerate_hid()
-            shorts = _pick(records, K750_VID, K750_PID,
-                           usage_page=0xFF00, usage=0x0001, min_in=7)
-            longs = _pick(records, K750_VID, K750_PID,
-                          usage_page=0xFF00, usage=0x0002, min_in=20)
-            if not shorts or not longs:
-                time.sleep(5)
-                continue
-            sw, lr = shorts[0], longs[0]
-            with lib_hid.HidDevice(sw["path"], write=True) as dev_w, \
-                    lib_hid.HidDevice(lr["path"], write=False) as dev_r:
-                idle = time.time()
-                next_lux = 0.0
-                while True:
-                    now = time.time()
-                    if now >= next_lux:
-                        # SetLightMeasure(max_num_of_reports=1, period=1s)
-                        cmd = bytes([0x10, _k750_dev, K750_PUSH_SUB,
-                                     0x03, 0x01, 0x01, 0x00])
-                        dev_w.write_output(cmd + b"\x00" * (sw["output_len"] - len(cmd)))
-                        next_lux = now + K750_LUX_INTERVAL
-                    data = dev_r.read_input(lr["input_len"], 300)
-                    if data:
-                        idle = time.time()
-                        if len(data) >= 10 and data[0] == 0x11 and data[2] == K750_PUSH_SUB:
-                            _k750_dev = data[1]
-                            event, pct = data[3], data[4]
-                            now_ts = time.time()
-                            state = data[9:].split(b"\x00", 1)[0].decode("ascii", "ignore")
-                            with _k750_lock:
-                                # Every solar event carries the battery level;
-                                # only the measurement reply carries lux.  The
-                                # command's echo (event 0x03) must be skipped:
-                                # its byte 4 is max_num_of_reports, not a level.
-                                if event in (0x00, 0x10, 0x20) and 0 <= pct <= 100:
-                                    _k750_last.update(pct=pct, state=state, ts=now_ts)
-                                if event == 0x10:
-                                    _k750_last.update(lux=(data[5] << 8) | data[6],
-                                                      lux_ts=now_ts)
-                            if event == 0x20:
-                                # Check-Light pressed: the event carries the
-                                # battery but lux=0, so measure right away and
-                                # let the UI pop up immediately.
-                                next_lux = 0.0
-                                cb = _k750_button_cb
-                                if cb:
-                                    try:
-                                        cb()
-                                    except Exception:
-                                        pass
-                    elif time.time() - idle > 5:
-                        break       # handle went stale (receiver re-plugged?)
-        except Exception:
-            time.sleep(2)
+    them.  A daemon thread holding the handles catches them all."""
+    _K750Watcher(_k750_stop).run()
 
 
 def _read_k750_push():
@@ -476,10 +592,7 @@ def _read_k750_push():
         0x20  Check-Light key    byte 4 = %, byte 9.. = b"GOOD"
     Lux is only filled in after SetLightMeasure, which the watcher sends.
     """
-    global _k750_thread
-    if _k750_thread is None:
-        _k750_thread = threading.Thread(target=_k750_watch_loop, daemon=True)
-        _k750_thread.start()
+    start_keyboard_watcher()
     with _k750_lock:
         pct, state, ts = _k750_last["pct"], _k750_last["state"], _k750_last["ts"]
         lux, lux_ts = _k750_last["lux"], _k750_last["lux_ts"]
@@ -508,13 +621,25 @@ def _parse_log_time(date_s, time_s):
         return 0.0
 
 
+def _parse_log_date(date_s):
+    """'2026/12/9' -> epoch seconds at local midnight (0.0 when unparseable)."""
+    try:
+        y, mo, da = [int(x) for x in date_s.split("/")]
+        return time.mktime((y, mo, da, 0, 0, 0, 0, 0, -1))
+    except Exception:
+        return 0.0
+
+
 def _parse_solar_daily():
-    """Newest daily summary line -> (pct, date_str).  This is what the
-    Logitech Solar app itself shows, so it is the authoritative value."""
+    """Newest daily summary line -> (pct, date_str, ts).  This is what the
+    Logitech Solar app itself shows, so it is the authoritative value.
+
+    The row only carries a date, so ``ts`` is that day's midnight: it must
+    never be mistaken for a "just read" timestamp."""
     try:
         text = _read_tail(SOLAR_DAILY, 1 << 20)
     except Exception:
-        return None, ""
+        return None, "", 0.0
     for line in reversed(text.strip().splitlines()):
         parts = [p.strip() for p in line.split(",")]
         if len(parts) < 2:
@@ -524,8 +649,8 @@ def _parse_solar_daily():
         except ValueError:
             continue
         if 0 <= v <= 100:
-            return v, parts[0]
-    return None, ""
+            return v, parts[0], _parse_log_date(parts[0])
+    return None, "", 0.0
 
 
 def _parse_solar_detailed():
@@ -577,7 +702,7 @@ def collect_keyboard(records, cache):
     pct_det, ts_det = _parse_solar_detailed()
     if pct_det is not None and 0 <= now - ts_det <= 600:
         res.update(pct=pct_det, status="ok", detail="太阳能 · 在线")
-        _cache_put(cache, "keyboard", pct_det, res["detail"])
+        _cache_put(cache, "keyboard", pct_det, res["detail"], ts=ts_det)
         return res
 
     path = SOLAR_DETAILED
@@ -596,17 +721,18 @@ def collect_keyboard(records, cache):
     #    (The -1 rows are link losses, not a dead column -- skip them.)
     pct = None
     src = ""
+    pct_ts = 0.0
     pct_det, ts_det = _parse_solar_detailed()
     if pct_det is not None and 0 <= now - ts_det <= 1800:
-        pct, src = pct_det, "detailed"
+        pct, src, pct_ts = pct_det, "detailed", ts_det
 
     # 2) Otherwise fall back to the daily summary -- the number the Logitech
     #    Solar app itself shows.  It is written at 00:01 for the *previous*
     #    day, so on its own it can be almost 24h old.
     if pct is None:
-        pct_daily, _date_daily = _parse_solar_daily()
+        pct_daily, _date_daily, ts_daily = _parse_solar_daily()
         if pct_daily is not None:
-            pct, src = pct_daily, "daily"
+            pct, src, pct_ts = pct_daily, "daily", ts_daily
 
     if pct is not None:
         # Liveness is judged by the detailed log, which is what stops being
@@ -633,7 +759,11 @@ def collect_keyboard(records, cache):
             else:
                 status, detail = "stale", "太阳能 · 日志 %s" % _ago(now - age)
             res.update(pct=pct, status=status, detail=detail)
-            _cache_put(cache, "keyboard", pct, res["detail"])
+            # Cache the log row's own time, not "now": re-reading the same old
+            # row must not keep refreshing the cache timestamp (or overwrite a
+            # newer direct reading).
+            _cache_put(cache, "keyboard", pct, res["detail"],
+                       ts=pct_ts or None)
             return res
     c = _cache_get(cache, "keyboard")
     if c:
@@ -683,6 +813,11 @@ def _xinput():
 
 
 def _xinput_scan():
+    """First XInput slot that reports a battery.
+
+    XInput does not expose which physical controller a slot belongs to, so
+    the result is only an approximate reading of *some* pad.  Callers must
+    not treat it as the target device's own measurement."""
     lib = _xinput()
     if not lib:
         return None
@@ -691,19 +826,22 @@ def _xinput_scan():
         if lib.XInputGetState(idx, ctypes.byref(st)) != 0:
             continue
         info = XINPUT_BATTERY_INFORMATION()
-        lib.XInputGetBatteryInformation(idx, 0, ctypes.byref(info))
+        if lib.XInputGetBatteryInformation(idx, 0, ctypes.byref(info)) != 0:
+            continue
         if info.BatteryType == 0:  # disconnected
             continue
-        lvl = {0: 0, 1: 25, 2: 60, 3: 100}.get(info.BatteryLevel, None)
-        if info.BatteryType == 1:
-            # Many 2.4G dongles (BIGBIG WON included) report BATTERY_TYPE_WIRED
-            # even when the pad is wireless, so never claim "wired" here.
-            return {"pct": lvl, "status": "ok",
-                    "detail": "USB 连接 · 电量档位 %d/3" % info.BatteryLevel}
-        if lvl is None:
+        if info.BatteryLevel > 3:  # the API only defines 0..3
             continue
-        return {"pct": lvl, "status": "ok",
-                "detail": "XInput · 电量档位 %d/3" % info.BatteryLevel}
+        lvl = {0: 0, 1: 25, 2: 60, 3: 100}[info.BatteryLevel]
+        if info.BatteryType == 1:
+            # Many 2.4G dongles (BIGBIG WON included) report
+            # BATTERY_TYPE_WIRED even when the pad is wireless, so never claim
+            # "wired" here.
+            return {"pct": lvl, "status": "ok", "approximate": True,
+                    "detail": "USB 连接 · 电量档位 %d/3（近似值）" % info.BatteryLevel}
+        return {"pct": lvl, "status": "ok", "approximate": True,
+                "detail": "XInput 通用来源 · 电量档位 %d/3（近似值）"
+                          % info.BatteryLevel}
     return None
 
 
@@ -809,8 +947,13 @@ def collect_gamepad(records, cache):
     x = _xinput_scan()
     if x:
         res.update(pct=x["pct"], status=x["status"], detail=x["detail"])
-        if x["pct"] is not None:
-            _cache_put(cache, "gamepad", x["pct"], x["detail"])
+        # The XInput slot cannot be tied to "our" controller, so a generic
+        # reading is shown as an approximation and never written to the
+        # device's cache -- another pad's level must not become this one's.
+        if x.get("approximate"):
+            res["detail"] = (x["detail"] + " · 未确认设备").strip()
+            return res
+        _cache_put(cache, "gamepad", x["pct"], x["detail"])
         return res
     c = _cache_get(cache, "gamepad")
     if c:

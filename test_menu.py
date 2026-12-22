@@ -59,7 +59,7 @@ cfg["taskbar"]["enabled"] = False
 config.save(cfg)
 
 items = collectors.collect_all({k: True for k in ("mouse", "headset", "keyboard", "gamepad")})
-ui = wui.MonitorUI(config.load(), items, callbacks={"save": lambda c: config.save(c)}, add_tray=False)
+ui = wui.MonitorUI(config.load(), items, callbacks={"save": config.apply_patch}, add_tray=False)
 ui.start()
 ui.ready.wait(5)
 time.sleep(1.2)

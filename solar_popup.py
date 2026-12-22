@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """Win10-style popup for the Logitech K750.
 
 Shown when the Check-Light key is pressed: a slim frosted card with a round

@@ -47,10 +47,11 @@ saved = {}
 autostart_calls = []
 
 
-def on_save(cfg):
-    # mimic App._save_config: persist, then re-read from disk
-    saved["cfg"] = cfg
-    config.save(cfg)
+def on_save(patch):
+    # mimic App._save_config: merge the change set into the live config,
+    # then persist the merged result
+    merged = config.apply_patch(patch)
+    saved["cfg"] = merged
 
 
 dlg = SettingsDialog(
