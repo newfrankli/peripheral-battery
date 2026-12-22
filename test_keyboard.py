@@ -16,6 +16,8 @@ sys.path.insert(0, HERE)
 import collectors as c
 
 ok = True
+# keep the regression test off the real receiver
+c.READ_HID = False
 
 
 def check(name, cond, extra=""):

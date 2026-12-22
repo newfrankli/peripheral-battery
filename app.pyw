@@ -114,6 +114,14 @@ class App:
                                 })
         self.ui.start()
         self.ui.ready.wait(3)
+        # The Check-Light key should pop up the solar card even before the
+        # first battery collection has finished.
+        try:
+            collectors.set_solar_button_callback(
+                lambda: self.q.put(("solar_button", None)))
+            collectors.start_keyboard_watcher()
+        except Exception:
+            pass
         threading.Thread(target=self._collector_loop, daemon=True,
                          name="collector").start()
         self.root.after(150, self._poll_queue)
@@ -183,6 +191,8 @@ class App:
                     self._open_settings()
                 elif kind == "save":
                     self._save_config(payload)
+                elif kind == "solar_button":
+                    self._show_solar_popup()
                 elif kind == "quit":
                     self._quit(payload)
                     return
@@ -226,6 +236,18 @@ class App:
         with self._cfg_lock:
             cfg = self.cfg
         self.dlg.show(cfg, self.items)
+
+    def _show_solar_popup(self):
+        """Win10-style card with the lux gauge and the battery level."""
+        try:
+            import solar_popup
+            solar_popup.show(self.root, collectors.get_k750_snapshot)
+            # The light measurement requested by the key press lands about a
+            # second later; redraw once it has.
+            self.root.after(1500, lambda: solar_popup.refresh_if_open(
+                collectors.get_k750_snapshot))
+        except Exception:
+            pass
 
     def _save_config(self, cfg):
         with self._cfg_lock:

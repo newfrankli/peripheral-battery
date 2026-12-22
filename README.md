@@ -30,7 +30,7 @@
 |---|---|---|
 | 鼠标 | 狼蛛 V3 SE | Compx HID 厂商协议（VID `3554` / PID `F5D5`，`0x04` 电量命令） |
 | 耳机 | iKF 影刺 Pro | Jieli LinkCodec HID 协议（VID `38B1` / PID `3418`） |
-| 键盘 | 罗技 K750（太阳能） | 只读罗技 Solar 服务的日志：优先取 detailed 日志里最近的实时电量，没有才回退到 daily 汇总行 |
+| 键盘 | 罗技 K750（太阳能） | 直接读键盘通过接收器推送的 HID++ 报文（电量、光强 lux、GOOD/低电状态），Solar 日志只在直读未就绪时兜底。光强靠 SetLightMeasure 主动触发测量（90 秒一次），所以接收器认不出 Solar App 也照样能读。**按键盘上的 Check-Light 键会弹出自制的小卡片**（圆盘显示光强、电池条显示电量，5 秒后淡出，鼠标悬停时不淡出，轻点关闭），因此罗技 Solar 服务的开机自启已停用 
 | 手柄 | 墨将 烈风 | BIGBIG WON 厂商协议（VID `413D`，usage page `0xFF7A`），XInput 兜底 |
 
 > 其他型号大概率不能直接用，但结构是通用的：在 `collectors.py` 里照着现有采集器加一个函数，再在 `NAMES` / 设置界面里加一项即可。
@@ -43,8 +43,8 @@
 
 | 文件 | 说明 |
 |---|---|
-| `PeriphBattery-v1.0.3.exe` | 单文件，双击即用，不需要安装 Python |
-| `PeriphBattery-v1.0.3.zip` | exe + 使用说明 |
+| `PeriphBattery-v1.0.4.exe` | 单文件，双击即用，不需要安装 Python |
+| `PeriphBattery-v1.0.4.zip` | exe + 使用说明 |
 | `Instructions-zh.txt` | 纯文本使用说明 |
 
 exe 没有数字签名，首次运行时 Windows SmartScreen 可能提示“Windows 已保护你的电脑”，点 **更多信息 → 仍要运行**。

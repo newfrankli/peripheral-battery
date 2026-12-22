@@ -11,6 +11,7 @@ import os
 import re
 import time
 import glob
+import threading
 from datetime import datetime
 
 import lib_hid
@@ -359,6 +360,135 @@ SOLAR_DETAILED = r"C:\ProgramData\LogiShrd\SolarApp\QID4002_3D3A17A8_detailed.lo
 SOLAR_DAILY = r"C:\ProgramData\LogiShrd\SolarApp\QID4002_3D3A17A8.log"
 SOLAR_GLOB = r"C:\ProgramData\LogiShrd\SolarApp\*_detailed.log"
 
+K750_VID = 0x046D
+K750_PID = 0xC52B
+K750_PUSH_SUB = 0x09      # HID++ 2.0 feature index of SOLAR DASHBOARD (0x4301)
+K750_LUX_INTERVAL = 90    # ask for a light measurement this often (seconds)
+READ_HID = True           # tests turn this off to stay off real hardware
+
+_k750_lock = threading.Lock()
+_k750_last = {"pct": None, "state": "", "lux": None, "lux_ts": 0.0, "ts": 0.0}
+_k750_dev = 0x02          # device index, learned from the reports themselves
+_k750_thread = None
+_k750_button_cb = None    # called when the Check-Light key is pressed
+
+
+def set_solar_button_callback(fn):
+    """Register a callback fired whenever the keyboard's Check-Light key is
+    pressed (HID++ solar event 0x20).  It runs on the watcher thread, so it
+    must be quick and thread-safe -- hand off to the UI through a queue."""
+    global _k750_button_cb
+    _k750_button_cb = fn
+
+
+def get_k750_snapshot():
+    """Current battery / lux / state as last reported by the keyboard."""
+    with _k750_lock:
+        return {"pct": _k750_last["pct"], "lux": _k750_last["lux"],
+                "state": _k750_last["state"], "ts": _k750_last["ts"],
+                "lux_ts": _k750_last["lux_ts"]}
+
+
+def start_keyboard_watcher():
+    """Start the K750 watcher early, so the Check-Light key works even before
+    the first battery collection has run."""
+    if READ_HID:
+        _read_k750_push()
+
+
+def _k750_watch_loop():
+    """Keep the handles open, collect the keyboard's reports and ask for a
+    light measurement every so often.
+
+    A fresh handle only sees reports sent after it was opened, and the K750
+    pushes one roughly every 90s, so reopening per poll would miss most of
+    them.  A daemon thread holding the handles catches them all.  It also
+    fires SetLightMeasure: without that command the light level in the report
+    is always 0, which is the whole reason the lux used to look dead.
+    """
+    global _k750_dev
+    while True:
+        try:
+            records = lib_hid.enumerate_hid()
+            shorts = _pick(records, K750_VID, K750_PID,
+                           usage_page=0xFF00, usage=0x0001, min_in=7)
+            longs = _pick(records, K750_VID, K750_PID,
+                          usage_page=0xFF00, usage=0x0002, min_in=20)
+            if not shorts or not longs:
+                time.sleep(5)
+                continue
+            sw, lr = shorts[0], longs[0]
+            with lib_hid.HidDevice(sw["path"], write=True) as dev_w, \
+                    lib_hid.HidDevice(lr["path"], write=False) as dev_r:
+                idle = time.time()
+                next_lux = 0.0
+                while True:
+                    now = time.time()
+                    if now >= next_lux:
+                        # SetLightMeasure(max_num_of_reports=1, period=1s)
+                        cmd = bytes([0x10, _k750_dev, K750_PUSH_SUB,
+                                     0x03, 0x01, 0x01, 0x00])
+                        dev_w.write_output(cmd + b"\x00" * (sw["output_len"] - len(cmd)))
+                        next_lux = now + K750_LUX_INTERVAL
+                    data = dev_r.read_input(lr["input_len"], 300)
+                    if data:
+                        idle = time.time()
+                        if len(data) >= 10 and data[0] == 0x11 and data[2] == K750_PUSH_SUB:
+                            _k750_dev = data[1]
+                            event, pct = data[3], data[4]
+                            now_ts = time.time()
+                            state = data[9:].split(b"\x00", 1)[0].decode("ascii", "ignore")
+                            with _k750_lock:
+                                # Every solar event carries the battery level;
+                                # only the measurement reply carries lux.  The
+                                # command's echo (event 0x03) must be skipped:
+                                # its byte 4 is max_num_of_reports, not a level.
+                                if event in (0x00, 0x10, 0x20) and 0 <= pct <= 100:
+                                    _k750_last.update(pct=pct, state=state, ts=now_ts)
+                                if event == 0x10:
+                                    _k750_last.update(lux=(data[5] << 8) | data[6],
+                                                      lux_ts=now_ts)
+                            if event == 0x20:
+                                # Check-Light pressed: the event carries the
+                                # battery but lux=0, so measure right away and
+                                # let the UI pop up immediately.
+                                next_lux = 0.0
+                                cb = _k750_button_cb
+                                if cb:
+                                    try:
+                                        cb()
+                                    except Exception:
+                                        pass
+                    elif time.time() - idle > 5:
+                        break       # handle went stale (receiver re-plugged?)
+        except Exception:
+            time.sleep(2)
+
+
+def _read_k750_push():
+    """(battery, state, lux) from the keyboard's own reports, or None.
+
+    Some receivers reject the 0xB5 discovery command the Logitech Solar
+    service relies on, so the service never sees the keyboard.  The keyboard
+    still sends HID++ 2.0 SOLAR DASHBOARD events (id 0x11, feature 0x09):
+        0x00  periodic battery   byte 4 = %, byte 9.. = b"GOOD"
+        0x10  light measurement  bytes 5-6 = lux, bytes 7-8 = battery ADC
+        0x20  Check-Light key    byte 4 = %, byte 9.. = b"GOOD"
+    Lux is only filled in after SetLightMeasure, which the watcher sends.
+    """
+    global _k750_thread
+    if _k750_thread is None:
+        _k750_thread = threading.Thread(target=_k750_watch_loop, daemon=True)
+        _k750_thread.start()
+    with _k750_lock:
+        pct, state, ts = _k750_last["pct"], _k750_last["state"], _k750_last["ts"]
+        lux, lux_ts = _k750_last["lux"], _k750_last["lux_ts"]
+    if pct is None or time.time() - ts > 300:
+        return None
+    if lux is not None and time.time() - lux_ts > 180:
+        lux = None
+    return pct, state, lux
+
 
 def _read_tail(path, nbytes=16384):
     with open(path, "rb") as f:
@@ -423,6 +553,33 @@ def _parse_solar_detailed():
 def collect_keyboard(records, cache):
     res = {"id": "keyboard", "name": "罗技 K750", "pct": None,
            "status": "missing", "detail": "", "source": "logi-solar"}
+    now = time.time()
+
+    # 1) Talk to the keyboard directly.  The Logitech Solar service used to
+    #    own the receiver, but this machine has it disabled (this receiver
+    #    rejects the 0xB5 discovery command the service needs anyway), so we
+    #    are the only reader and get both battery and light level.
+    if READ_HID:
+        push = _read_k750_push()
+        if push:
+            pct, state, lux = push
+            detail = "太阳能 · 直读"
+            if lux is not None:
+                detail += " · %d lux" % lux
+            if state and state.upper() != "GOOD":
+                detail += "（%s）" % state
+            res.update(pct=pct, status="ok", detail=detail)
+            _cache_put(cache, "keyboard", pct, res["detail"])
+            return res
+
+    # 2) No direct reading (watcher still warming up): fall back to the logs
+    #    the Solar service left behind, if it was ever enabled here.
+    pct_det, ts_det = _parse_solar_detailed()
+    if pct_det is not None and 0 <= now - ts_det <= 600:
+        res.update(pct=pct_det, status="ok", detail="太阳能 · 在线")
+        _cache_put(cache, "keyboard", pct_det, res["detail"])
+        return res
+
     path = SOLAR_DETAILED
     if not os.path.exists(path):
         cands = glob.glob(SOLAR_GLOB)
@@ -433,7 +590,6 @@ def collect_keyboard(records, cache):
                            detail="Solar 服务日志不可用")
             return res
         path = max(cands, key=os.path.getmtime)
-    now = time.time()
 
     # 1) The detailed log is the live source: while the keyboard is linked it
     #    appends a row every ~90s, and the battery column is a real 0..100.
@@ -459,28 +615,32 @@ def collect_keyboard(records, cache):
         age = now - os.path.getmtime(path)
         # K750 是太阳能键盘：休眠时 Solar 服务不写日志属正常现象，
         # 电量又几乎不掉，所以 30 分钟内算在线，6 小时内算休眠，再久才算过期。
-        if src == "daily":
-            # the value is yesterday's summary even though the service is up
-            if age < 1800:
-                status, detail = "ok", "太阳能 · 在线（日汇总）"
+        # 过期很久的日汇总若写着 0%，是旧日志的空值，别当成"没电"显示。
+        stale_zero = src == "daily" and pct == 0 and age > 21600
+        if not stale_zero:
+            if src == "daily":
+                # the value is yesterday's summary even though the service is up
+                if age < 1800:
+                    status, detail = "ok", "太阳能 · 在线（日汇总）"
+                elif age < 21600:
+                    status, detail = "asleep", "太阳能 · 休眠（日汇总）"
+                else:
+                    status, detail = "stale", "太阳能 · 日汇总 %s" % _ago(now - age)
+            elif age < 1800:
+                status, detail = "ok", "太阳能 · 在线"
             elif age < 21600:
-                status, detail = "asleep", "太阳能 · 休眠（日汇总）"
+                status, detail = "asleep", "太阳能 · 休眠（日志 %s）" % _ago(now - age)
             else:
-                status, detail = "stale", "太阳能 · 日汇总 %s" % _ago(now - age)
-        elif age < 1800:
-            status, detail = "ok", "太阳能 · 在线"
-        elif age < 21600:
-            status, detail = "asleep", "太阳能 · 休眠（日志 %s）" % _ago(now - age)
-        else:
-            status, detail = "stale", "太阳能 · 日志 %s" % _ago(now - age)
-        res.update(pct=pct, status=status, detail=detail)
-        _cache_put(cache, "keyboard", pct, res["detail"])
-        return res
+                status, detail = "stale", "太阳能 · 日志 %s" % _ago(now - age)
+            res.update(pct=pct, status=status, detail=detail)
+            _cache_put(cache, "keyboard", pct, res["detail"])
+            return res
     c = _cache_get(cache, "keyboard")
     if c:
-        res.update(pct=c["pct"], status="stale", detail="Solar 日志无数据")
+        res.update(pct=c["pct"], status="stale",
+                   detail="按 Check-Light 刷新（上次 %s）" % _ago(c["ts"]))
     else:
-        res.update(status="offline", detail="Solar 日志无数据")
+        res.update(status="offline", detail="按 Check-Light 键读取电量")
     return res
 
 
