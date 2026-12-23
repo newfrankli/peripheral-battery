@@ -30,7 +30,7 @@
 |---|---|---|
 | 鼠标 | 狼蛛 V3 SE | Compx HID 厂商协议（VID `3554` / PID `F5D5`，`0x04` 电量命令） |
 | 耳机 | iKF 影刺 Pro | Jieli LinkCodec HID 协议（VID `38B1` / PID `3418`） |
-| 键盘 | 罗技 K750（太阳能） | 直接读键盘通过接收器推送的 HID++ 报文（电量、光强 lux、GOOD/低电状态），Solar 日志只在直读未就绪时兜底。光强靠 SetLightMeasure 主动触发测量（90 秒一次），所以接收器认不出 Solar App 也照样能读。**按键盘上的 Check-Light 键会弹出自制的小卡片**（圆盘显示光强、电池条显示电量，5 秒后淡出，鼠标悬停时不淡出，轻点关闭），因此罗技 Solar 服务的开机自启已停用 
+| 键盘 | 罗技 K750（太阳能） | 直接读键盘通过接收器推送的 HID++ 报文（电量、光强 lux、GOOD/低电状态），Solar 日志只在直读未就绪时兜底。光强靠 SetLightMeasure 主动触发测量（90 秒一次），所以接收器认不出 Solar App 也照样能读。**按键盘上的 Check-Light 键会弹出毛玻璃小卡片**：表盘沿用罗技原版的非线性刻度（0/25/50/100/250/500，超过 500 显示 `500+`），光照分五档配色，下方是电池条；5 秒后淡出，悬停暂停，轻点关闭。因此罗技 Solar 服务的开机自启已停用。协议细节见 [docs/K750-适配指南.md](docs/K750-适配指南.md) |
 | 手柄 | 墨将 烈风 | BIGBIG WON 厂商协议（VID `413D`，usage page `0xFF7A`），XInput 兜底 |
 
 > 其他型号大概率不能直接用，但结构是通用的：在 `collectors.py` 里照着现有采集器加一个函数，再在 `NAMES` / 设置界面里加一项即可。
@@ -43,8 +43,8 @@
 
 | 文件 | 说明 |
 |---|---|
-| `PeriphBattery-v1.0.5.exe` | 单文件，双击即用，不需要安装 Python |
-| `PeriphBattery-v1.0.5.zip` | exe + 使用说明 |
+| `PeriphBattery-v1.0.6.exe` | 单文件，双击即用，不需要安装 Python |
+| `PeriphBattery-v1.0.6.zip` | exe + 使用说明 |
 | `Instructions-zh.txt` | 纯文本使用说明 |
 
 exe 没有数字签名，首次运行时 Windows SmartScreen 可能提示“Windows 已保护你的电脑”，点 **更多信息 → 仍要运行**。
@@ -127,7 +127,11 @@ python -m PyInstaller --noconfirm --clean periph_battery.spec
 | `test_*.py` | 回归测试（设置、锁定、任务栏、托盘、菜单、缓存、键盘数据源、压力） |
 | `verify.py` / `shot.py` | 无人值守验收脚本与截图工具 |
 | `run_all_tests.bat` | 一键跑全部回归测试 |
+| `solar_popup.py` | Check-Light 光强卡片：毛玻璃分层窗口、270° 表盘、五档分级 |
 | `docs/验收报告.md` | 开发阶段的验收记录与技术细节 |
+| `docs/项目审计报告.md` | 13 项问题的审计结论与逐项修复记录 |
+| `docs/K750-适配指南.md` | 给其他想适配 K750 的人的 HID++ 协议与实现说明 |
+| `docs/logitech-solar/` | 从罗技 Solar App 提取的刻度、分级、几何参数与对比截图 |
 
 运行时会在 `%LOCALAPPDATA%\PeriphBattery\` 下生成配置、缓存、`live.json`、`error.log` 和若干 `.flag` 控制文件；这些都不在仓库里。
 

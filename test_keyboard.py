@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Keyboard source priority: live detailed log beats the daily summary.
+"""Offline checks for K750 data sources and Check-Light rendering.
 
 Uses synthetic logs so the result does not depend on what the Solar service
 happened to write today.
@@ -14,6 +14,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 import collectors as c
+import solar_popup as popup
+from PIL import Image
 
 ok = True
 # keep the regression test off the real receiver
@@ -99,6 +101,35 @@ check("用缓存值 42", r["pct"] == 42, str(r["pct"]))
 check("状态 offline", r["status"] == "offline", r["status"])
 
 c.SOLAR_DAILY, c.SOLAR_DETAILED, c.SOLAR_GLOB = orig_daily, orig_detailed, orig_glob
+
+print("[6] Check-Light 毛玻璃卡片（离屏渲染）")
+size = (popup.CARD_W + 2 * popup.MARGIN, popup.CARD_H + 2 * popup.MARGIN)
+for dark, color in ((True, "black"), (False, "white")):
+    shot = Image.new("RGB", size, color)
+    bg = popup._blur(shot)
+    check("根据背景亮度切换配色", popup._glass(bg, bg.size)[1] == dark, color)
+    snap = {"lux": 142, "pct": 96, "state": "GOOD", "ts": now}
+    img = popup.render(snap, popup.SS, bg)
+    check("透明圆角，卡片内不漏出清晰桌面", img.getpixel((0, 0))[3] == 0
+          and img.getpixel((size[0] // 2, size[1] // 2))[3] == 255)
+    check("刷新相同读数时底纹保持稳定", img.tobytes() == popup.render(snap, popup.SS, bg).tobytes())
+
+for lux, pct in ((None, None), (0, 0), (65535, 100)):
+    img = popup.render({"lux": lux, "pct": pct}, 2 * popup.SS)
+    check("桌面不可用时仍能按 200% 缩放显示", img.size == tuple(v * 2 for v in size), str(lux))
+
+print("[7] Check-Light 分段刻度和光照分级")
+frames = {0: 0, 25: 26, 50: 52, 100: 77, 142: 84, 200: 94, 250: 103, 500: 128, 65535: 128}
+check("指示点与原版刻度对齐，超过 500 时停在满格",
+      all(popup._lux_frame(v) == frame for v, frame in frames.items()))
+for readings, colors, text in [((None,), popup.MUTED, "尚未测量"),
+                               ((0, 24), popup.BAD, "光线不足"),
+                               ((25, 49), popup.DIM, "光线偏暗"),
+                               ((50, 99), popup.FAIR, "光线尚可"),
+                               ((100, 142, 249), popup.OK, "光线充足"),
+                               ((250, 500, 65535), popup.BRIGHT, "光线极佳")]:
+    check(text, all(popup.level_of(v, dark) == (colors[dark], text)
+                    for dark in (False, True) for v in readings), str(readings))
 
 print("")
 print("RESULT: %s" % ("ALL OK" if ok else "FAILED"))

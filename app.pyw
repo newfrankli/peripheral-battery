@@ -314,7 +314,7 @@ class App:
         self.dlg.show(cfg, self.items)
 
     def _show_solar_popup(self):
-        """Win10-style card with the lux gauge and the battery level."""
+        """Show the K750 Check-Light card and refresh it after measurement."""
         try:
             import solar_popup
             solar_popup.show(self.root, collectors.get_k750_snapshot)
