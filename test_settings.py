@@ -39,6 +39,10 @@ base["widget"].update(enabled=True, locked=True, show_labels=True,
                       show_ring=True, scale=1.4)
 base["taskbar"].update(enabled=False, scale=1.0)
 base["poll_seconds"] = 30
+# Tests run against a throwaway config dir where autostart defaults to False.
+# Seed it with True so the dialog's "turn it off" path has something to change
+# (that is what makes the on_autostart callback fire).
+base["autostart"] = True
 config.save(base)
 
 root = tk.Tk()
@@ -136,8 +140,8 @@ cfg3["widget"].update(enabled=True, locked=True, show_labels=True,
 cfg3["taskbar"]["enabled"] = False
 cfg3["taskbar"]["scale"] = 1.0
 cfg3["poll_seconds"] = 30
-config.save(cfg3)
-config.set_autostart(True)
+# Config file only: registering/removing the real scheduled task belongs to
+# the app, not to a test run against a throwaway config directory.
 cfg3["autostart"] = True
 config.save(cfg3)
 print("  restored:", json.dumps({k: cfg3[k] for k in ("poll_seconds", "autostart")},

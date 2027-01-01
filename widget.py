@@ -111,6 +111,12 @@ user32.SetProcessDpiAwarenessContext.argtypes = [c_void_p]
 user32.SetProcessDpiAwarenessContext.restype = W.BOOL
 user32.GetSystemMetrics.argtypes = [c_int]
 user32.SystemParametersInfoW.argtypes = [W.UINT, W.UINT, c_void_p, W.UINT]
+user32.MonitorFromWindow.argtypes = [W.HWND, W.DWORD]
+user32.MonitorFromWindow.restype = W.HMONITOR
+user32.GetMonitorInfoW.argtypes = [W.HMONITOR, c_void_p]
+user32.GetMonitorInfoW.restype = W.BOOL
+shell32.SHQueryUserNotificationState.argtypes = [POINTER(c_int)]
+shell32.SHQueryUserNotificationState.restype = ctypes.c_long
 
 gdi32.CreateCompatibleDC.argtypes = [W.HDC]
 gdi32.CreateCompatibleDC.restype = W.HDC
@@ -133,6 +139,11 @@ class BITMAPINFOHEADER(Structure):
 class BLENDFUNCTION(Structure):
     _fields_ = [("BlendOp", c_ubyte), ("BlendFlags", c_ubyte),
                 ("SourceConstantAlpha", c_ubyte), ("AlphaFormat", c_ubyte)]
+
+
+class MONITORINFO(Structure):
+    _fields_ = [("cbSize", W.DWORD), ("rcMonitor", W.RECT),
+                ("rcWork", W.RECT), ("dwFlags", W.DWORD)]
 
 
 class WNDCLASSW(Structure):
@@ -169,6 +180,8 @@ HWND_NOTOPMOST = -2
 HWND_BOTTOM = 1
 HWND_TOP = 0
 GWL_EXSTYLE = -20
+GWL_STYLE = -16
+WS_MAXIMIZE = 0x01000000
 ULW_ALPHA = 0x00000002
 AC_SRC_ALPHA = 0x01
 WM_DESTROY = 0x0002
@@ -937,6 +950,81 @@ def _is_autohidden(raw, sw, sh):
     return vis_w * vis_h < 0.5 * full_w * full_h
 
 
+def _monitor_of(hwnd):
+    """Return (hmonitor, monitor rect) for the display ``hwnd`` sits on."""
+    mon = user32.MonitorFromWindow(hwnd, 2)      # MONITOR_DEFAULTTONEAREST
+    if not mon:
+        return None, None
+    mi = MONITORINFO()
+    mi.cbSize = ctypes.sizeof(MONITORINFO)
+    if not user32.GetMonitorInfoW(mon, byref(mi)):
+        return None, None
+    return mon, mi.rcMonitor
+
+
+# Shell windows that are "fullscreen" by nature (the desktop always covers
+# the screen).  Our own strip counts too, should it ever hold the foreground.
+_NON_APP_CLASSES = {"Progman", "WorkerW", "Shell_TrayWnd",
+                    "Shell_SecondaryTrayWnd", "PeriphBatteryWidget",
+                    "PeriphBatteryTaskbar"}
+
+
+# Notification state the shell reports while an exclusive-mode D3D app owns
+# the screen.  Geometry alone misses the rare title whose window rect comes
+# back empty in exclusive mode.
+_QUNS_D3D_FULLSCREEN = 3
+
+
+def _quns_exclusive_fullscreen():
+    try:
+        state = c_int(0)
+        if shell32.SHQueryUserNotificationState(byref(state)) != 0:
+            return False
+        return state.value == _QUNS_D3D_FULLSCREEN
+    except Exception:
+        return False
+
+
+def fullscreen_covers_taskbar(taskbar_hwnd=None):
+    """True while a full-screen window hides the taskbar.
+
+    A game going full screen does not move Shell_TrayWnd: the rectangle stays
+    on screen and merely ends up under the game, so ``_is_autohidden`` never
+    fires.  The strip is topmost, which is exactly why it kept floating over
+    the game.  Only the monitor the taskbar lives on matters, so a game on a
+    second screen leaves the main bar alone.  Borderless ("windowed
+    fullscreen") games are covered too: the foreground window reaching every
+    edge of its monitor is the one signal both modes share.
+    """
+    fg = user32.GetForegroundWindow()
+    if not fg:
+        return False
+    name = ctypes.create_unicode_buffer(64)
+    if not user32.GetClassNameW(fg, name, 64):
+        return False
+    if name.value in _NON_APP_CLASSES:
+        return False
+    mon, m = _monitor_of(fg)
+    if not m:
+        return False
+    if taskbar_hwnd:
+        bar_mon, _bar_rect = _monitor_of(taskbar_hwnd)
+        if bar_mon and mon and bar_mon != mon:
+            return False
+    if _quns_exclusive_fullscreen():
+        return True
+    # A maximised window also reaches every screen edge (and its frame even
+    # overhangs them), but the taskbar is still on screen, so it must not
+    # count as fullscreen.  Games in "windowed fullscreen" never carry
+    # WS_MAXIMIZE.
+    if user32.GetWindowLongW(fg, GWL_STYLE) & WS_MAXIMIZE:
+        return False
+    r = W.RECT()
+    if not user32.GetWindowRect(fg, byref(r)):
+        return False
+    return not (r.left > m.left + 1 or r.top > m.top + 1
+                or r.right < m.right - 1 or r.bottom < m.bottom - 1)
+
 
 def _toolbar_is_empty(h):
     """True for a ToolbarWindow32 that holds no buttons.
@@ -1343,6 +1431,13 @@ class MonitorUI(threading.Thread):
             return
         tc = self.cfg.get("taskbar", {})
         enabled = bool(tc.get("enabled", False))
+        # A full-screen game leaves the taskbar rect where it was (it just
+        # covers it), so without this the topmost strip kept floating on top
+        # of the game.  Hide it until the game gives the screen back.
+        shell = user32.FindWindowW("Shell_TrayWnd", None)
+        if shell and fullscreen_covers_taskbar(shell):
+            self.tb.show(False)
+            return
         raw = taskbar_rect()
         if not raw:
             self.tb.show(False)
@@ -1363,7 +1458,6 @@ class MonitorUI(threading.Thread):
         w, h = self.tb.size
         bar_w = tr.right - tr.left
         bar_h = tr.bottom - tr.top
-        shell = user32.FindWindowW("Shell_TrayWnd", None)
 
         if bar_w >= bar_h:                      # horizontal taskbar
             free = _taskbar_free_span(shell, tr, w + 6)
@@ -1394,7 +1488,10 @@ class MonitorUI(threading.Thread):
         """Called on a short timer so the strip slides with the taskbar.
 
         Repositioning is skipped unless the taskbar actually moved, so a parked
-        taskbar costs one GetWindowRect per tick and nothing else.
+        taskbar costs one GetWindowRect per tick and nothing else.  The
+        full-screen state is part of the key: entering or leaving a game does
+        not move the taskbar, but it does change whether the strip belongs on
+        screen.
         """
         if not self.tb or not self.tb.hwnd:
             return
@@ -1402,7 +1499,9 @@ class MonitorUI(threading.Thread):
         if not tc.get("enabled", False):
             return
         raw = taskbar_rect()
-        key = (raw.left, raw.top, raw.right, raw.bottom) if raw else None
+        shell = user32.FindWindowW("Shell_TrayWnd", None)
+        fs = bool(shell and fullscreen_covers_taskbar(shell))
+        key = (raw.left, raw.top, raw.right, raw.bottom, fs) if raw else (None, fs)
         if key == getattr(self, "_tb_key", ("init",)):
             return
         self._tb_key = key

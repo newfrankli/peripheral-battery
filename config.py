@@ -8,7 +8,8 @@ import os
 APP_ID = "PeriphBattery"
 APP_NAME = "外设电量"
 
-BASE_DIR = os.path.join(os.environ.get("LOCALAPPDATA", r"C:\Temp"), APP_ID)
+BASE_DIR = os.environ.get("PERIPHBATTERY_HOME") or os.path.join(
+    os.environ.get("LOCALAPPDATA", r"C:\Temp"), APP_ID)
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 
 DEFAULTS = {

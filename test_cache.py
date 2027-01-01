@@ -16,7 +16,7 @@ sys.path.insert(0, HERE)
 
 import collectors
 
-P = os.path.join(os.environ["LOCALAPPDATA"], "PeriphBattery", "last_good.json")
+P = os.path.join(collectors.STATE_DIR, "last_good.json")
 ok = True
 
 

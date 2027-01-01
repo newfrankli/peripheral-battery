@@ -20,7 +20,8 @@ import lib_hid
 # helpers
 # ---------------------------------------------------------------------------
 
-STATE_DIR = os.path.join(os.environ.get("LOCALAPPDATA", r"C:\Temp"), "PeriphBattery")
+STATE_DIR = os.environ.get("PERIPHBATTERY_HOME") or os.path.join(
+    os.environ.get("LOCALAPPDATA", r"C:\Temp"), "PeriphBattery")
 LOG_PATH = os.path.join(STATE_DIR, "error.log")
 LOG_MAX_BYTES = 256 * 1024
 

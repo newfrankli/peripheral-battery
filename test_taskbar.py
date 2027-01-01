@@ -179,6 +179,33 @@ shot.grab((max(0, x - 320), max(0, y - 70), min(2560, x + w + 30),
            min(1600, y + h + 60)))[0].save("_debug/taskbar_strip.png")
 print("     _debug/taskbar_strip.png")
 
+print("\n[3b] 全屏游戏时让位（不浮在游戏上）")
+sw3, sh3 = wui.screen_size()
+bar3 = wui.W.RECT(0, sh3 - 48, sw3, sh3)      # a taskbar that stays on screen
+try:
+    import unittest.mock as _mock
+    with _mock.patch.object(wui, "taskbar_rect", return_value=bar3), \
+            _mock.patch.object(wui, "fullscreen_covers_taskbar", return_value=True):
+        for _ in range(20):
+            ui._follow_taskbar()
+            if not u.IsWindowVisible(tb.hwnd):
+                break
+            time.sleep(0.05)
+        check("全屏时电量条隐藏", not u.IsWindowVisible(tb.hwnd))
+    for _ in range(20):
+        want3 = (not wui._is_autohidden(wui.taskbar_rect() or bar3,
+                                        *wui.screen_size())
+                 and not wui.fullscreen_covers_taskbar(
+                     u.FindWindowW("Shell_TrayWnd", None)))
+        ui._follow_taskbar()
+        if bool(u.IsWindowVisible(tb.hwnd)) == want3:
+            break
+        time.sleep(0.05)
+    check("退出全屏后恢复与任务栏一致",
+          bool(u.IsWindowVisible(tb.hwnd)) == want3, "want=%s" % want3)
+except Exception as e:
+    check("全屏让位（检查失败）", False, str(e))
+
 print("\n[4] 关闭后隐藏")
 c2 = config.load()
 c2["taskbar"]["enabled"] = False

@@ -3,6 +3,13 @@ rem Run every regression test in order and summarise the result.
 setlocal enabledelayedexpansion
 cd /d "%~dp0"
 
+rem Point the tests at a throwaway config directory.  They flip devices and
+rem the taskbar strip on and off, and that must never touch the config the
+rem user is actually running with.
+set "PERIPHBATTERY_HOME=%TEMP%\PeriphBatteryTests"
+if exist "%PERIPHBATTERY_HOME%" rmdir /s /q "%PERIPHBATTERY_HOME%"
+mkdir "%PERIPHBATTERY_HOME%" >nul 2>&1
+
 set PY=python
 if not exist "%PY%" set PY=python
 
